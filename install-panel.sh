@@ -79,16 +79,18 @@ if ask_yes_no "Set up with a domain name (with SSL)?" "y"; then
     LISTEN_PORT=""
     info "Will configure Nginx + Let's Encrypt for $FQDN"
 else
-    LISTEN_PORT=$(ask "Port to listen on" "8080")
+    LISTEN_PORT=$(ask "Port to listen on" "80")
     # Validate port
     while ! [[ "$LISTEN_PORT" =~ ^[0-9]+$ ]] || [[ "$LISTEN_PORT" -lt 1 || "$LISTEN_PORT" -gt 65535 ]]; do
         warn "Invalid port. Enter a number between 1 and 65535."
-        LISTEN_PORT=$(ask "Port to listen on" "8080")
+        LISTEN_PORT=$(ask "Port to listen on" "80")
     done
+    # Remove default nginx site if present so it doesn't interfere with port check
+    rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
     if ! check_port_available "$LISTEN_PORT"; then
         warn "Port $LISTEN_PORT is already in use."
         if ! ask_yes_no "Continue anyway?" "n"; then
-            LISTEN_PORT=$(ask "Port to listen on" "8080")
+            LISTEN_PORT=$(ask "Port to listen on" "80")
         fi
     fi
     FQDN=""
@@ -113,7 +115,17 @@ if [[ "$DB_CHOICE" == "2" ]]; then
     # Test connection if PHP is available
     if check_command php; then
         info "Testing database connection..."
-        if php -r "try { new PDO('mysql:host=${DB_HOST};port=${DB_PORT};dbname=${DB_DATABASE}', '${DB_USERNAME}', '${DB_PASSWORD}'); echo 'ok'; } catch(Exception \$e) { echo 'fail: ' . \$e->getMessage(); exit(1); }" 2>/dev/null; then
+        if DB_HOST="$DB_HOST" DB_PORT="$DB_PORT" DB_DATABASE="$DB_DATABASE" DB_USERNAME="$DB_USERNAME" DB_TEST_PASS="$DB_PASSWORD" php -r '
+            $pass = getenv("DB_TEST_PASS");
+            $dsn = "mysql:host=" . getenv("DB_HOST") . ";port=" . getenv("DB_PORT") . ";dbname=" . getenv("DB_DATABASE");
+            try {
+                new PDO($dsn, getenv("DB_USERNAME"), $pass);
+                echo "ok";
+            } catch (Exception $e) {
+                echo "fail: " . $e->getMessage();
+                exit(1);
+            }
+        ' 2>/dev/null; then
             success "Database connection successful"
         else
             warn "Could not connect to the database."
@@ -355,6 +367,9 @@ configure_env() {
     php artisan environment:setup "${env_args[@]}" --no-interaction
 
     if [[ "$DB_CONNECTION" == "sqlite" ]]; then
+        if ! check_command sqlite3; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y sqlite3
+        fi
         touch database/database.sqlite
     fi
 
