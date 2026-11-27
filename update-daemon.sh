@@ -5,17 +5,29 @@ set -euo pipefail
 #  skyportd Daemon Updater
 # ──────────────────────────────────────────────────────────────
 
+TMP_UI_DIR=""
+TMP_WORK_DIR=""
+
+cleanup_tmp() {
+    [[ -n "$TMP_UI_DIR" && -d "$TMP_UI_DIR" ]] && rm -rf "$TMP_UI_DIR"
+    [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]] && rm -rf "$TMP_WORK_DIR"
+}
+trap cleanup_tmp EXIT
+
 INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ ! -f "$INSTALLER_DIR/lib/ui.sh" ]]; then
-    INSTALLER_DIR=$(mktemp -d)
+    TMP_UI_DIR=$(mktemp -d)
+    INSTALLER_DIR="$TMP_UI_DIR"
     mkdir -p "$INSTALLER_DIR/lib"
     apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
     curl -fsSL "https://raw.githubusercontent.com/skyportsh/installer/main/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
 fi
+# shellcheck source=lib/ui.sh
 source "$INSTALLER_DIR/lib/ui.sh"
 
 INSTALL_DIR="/etc/skyportd"
 LOG_FILE="/tmp/skyport-update.log"
+REQUESTED_VERSION="${1:-}"
 
 trap 'abort_with_log "Update failed at line $LINENO."' ERR
 
@@ -23,7 +35,25 @@ banner "Daemon Updater                                          "
 
 check_root
 echo ""
-> "$LOG_FILE"
+install -m 600 /dev/null "$LOG_FILE"
+
+# ── Helpers ──────────────────────────────────────────────────
+
+normalize_version() {
+    local v="$1"
+    [[ "$v" =~ ^v?[A-Za-z0-9._-]+$ ]] || return 1
+    [[ "$v" == v* ]] || v="v$v"
+    echo "$v"
+}
+
+service_is_stable() {
+    local i
+    for i in 1 2 3 4; do
+        sleep 1
+        systemctl is-active --quiet skyportd || return 1
+    done
+    return 0
+}
 
 # ── Check installation ───────────────────────────────────────
 
@@ -50,37 +80,82 @@ esac
 step "Update source"
 
 LATEST_TAG=$(latest_github_release "skyportsh/skyportd")
+TARGET_TAG=""
 
-if [[ -n "$LATEST_TAG" ]]; then
+if [[ -n "$REQUESTED_VERSION" ]]; then
+    if ! TARGET_TAG=$(normalize_version "$REQUESTED_VERSION"); then
+        error "Invalid version format: $REQUESTED_VERSION"
+        exit 1
+    fi
+    info "Target version: $TARGET_TAG"
+    UPDATE_MODE="release"
+elif [[ -n "$LATEST_TAG" ]]; then
     info "Latest release: $LATEST_TAG"
+    info "The daemon version must match your panel's APP_VERSION."
+    CHOSEN=$(ask "Version to install" "$LATEST_TAG")
+    if ! TARGET_TAG=$(normalize_version "$CHOSEN"); then
+        error "Invalid version format: $CHOSEN"
+        exit 1
+    fi
     UPDATE_MODE="release"
 else
     info "No stable release found — will build from source."
     UPDATE_MODE="source"
 fi
 
+warn "The panel must run the same version (${TARGET_TAG:-main}), otherwise it cannot manage this node."
 if ! ask_yes_no "Proceed with update?" "y"; then
     info "Update cancelled."
     exit 0
 fi
 
-# ── Back up ──────────────────────────────────────────────────
+# ── Download / build to temp before stopping service ─────────
+
+step "Downloading update"
+
+TMP_WORK_DIR=$(mktemp -d)
+STAGED_BIN="$TMP_WORK_DIR/skyportd"
+
+download_release() {
+    curl -fsSL --retry 3 "https://github.com/skyportsh/skyportd/releases/download/${TARGET_TAG}/${ARTIFACT}" \
+        -o "$STAGED_BIN"
+    chmod +x "$STAGED_BIN"
+}
+
+build_from_source() {
+    DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config >> "$LOG_FILE" 2>&1
+    if ! check_command cargo; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+        # shellcheck source=/dev/null
+        source "$HOME/.cargo/env"
+    fi
+    local build_dir="$TMP_WORK_DIR/src"
+    git clone --depth 1 https://github.com/skyportsh/skyportd.git "$build_dir"
+    cd "$build_dir"
+    cargo build --release
+    cp target/release/skyportd "$STAGED_BIN"
+    chmod +x "$STAGED_BIN"
+    cd /
+}
+
+if [[ "$UPDATE_MODE" == "release" ]]; then
+    run_step "Downloading ${TARGET_TAG}" download_release
+else
+    run_step "Building from source (this takes a while)" build_from_source
+fi
+
+if [[ ! -x "$STAGED_BIN" ]]; then
+    abort_with_log "Staged skyportd binary not found after download/build."
+fi
+
+# ── Stop service & consistent backup ─────────────────────────
 
 step "Preparing update"
 
-backup_daemon() {
-    local backup_dir="$INSTALL_DIR/backups"
-    local timestamp
-    timestamp=$(date +%Y%m%d_%H%M%S)
-    mkdir -p "$backup_dir"
-    cp "$INSTALL_DIR/skyportd" "$backup_dir/skyportd_${timestamp}"
-    cp -r "$INSTALL_DIR/config" "$backup_dir/config_${timestamp}"
-    echo "Backed up to $backup_dir"
-}
-
-run_step "Backing up current binary and config" backup_daemon
-
-# ── Stop service ─────────────────────────────────────────────
+WAS_ACTIVE=false
+if systemctl is-active --quiet skyportd; then
+    WAS_ACTIVE=true
+fi
 
 stop_daemon() {
     systemctl stop skyportd 2>/dev/null || true
@@ -88,58 +163,82 @@ stop_daemon() {
 
 run_step "Stopping skyportd" stop_daemon
 
-# ── Download / build ─────────────────────────────────────────
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+BACKUP_SUBDIR="$INSTALL_DIR/backups/${TIMESTAMP}"
 
-step "Downloading update"
-
-download_release() {
-    curl -fsSL --retry 3 "https://github.com/skyportsh/skyportd/releases/download/${LATEST_TAG}/${ARTIFACT}" \
-        -o "$INSTALL_DIR/skyportd"
-    chmod +x "$INSTALL_DIR/skyportd"
-}
-
-build_from_source() {
-    DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config >> "$LOG_FILE" 2>&1
-    if ! check_command cargo; then
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-        source "$HOME/.cargo/env"
+backup_daemon() {
+    (umask 077 && mkdir -p "$BACKUP_SUBDIR")
+    chmod 700 "$BACKUP_SUBDIR"
+    cp -p "$INSTALL_DIR/skyportd" "$BACKUP_SUBDIR/skyportd"
+    if [[ -d "$INSTALL_DIR/config" ]]; then
+        cp -rp "$INSTALL_DIR/config" "$BACKUP_SUBDIR/config"
     fi
-    local build_dir
-    build_dir=$(mktemp -d)
-    git clone --depth 1 https://github.com/skyportsh/skyportd.git "$build_dir"
-    cd "$build_dir"
-    cargo build --release
-    cp target/release/skyportd "$INSTALL_DIR/skyportd"
-    chmod +x "$INSTALL_DIR/skyportd"
-    cd /
-    rm -rf "$build_dir"
+    # SQLite registry is copied while skyportd is stopped so WAL/SHM stay consistent.
+    local db_file
+    for db_file in "$INSTALL_DIR"/skyportd.db*; do
+        if [[ -f "$db_file" ]]; then
+            cp -p "$db_file" "$BACKUP_SUBDIR/"
+        fi
+    done
+    echo "Backed up to $BACKUP_SUBDIR"
 }
 
-if [[ "$UPDATE_MODE" == "release" ]]; then
-    run_step "Downloading ${LATEST_TAG}" download_release
-else
-    run_step "Building from source (this takes a while)" build_from_source
-fi
+run_step "Backing up binary, config, and database" backup_daemon
 
-if [[ ! -x "$INSTALL_DIR/skyportd" ]]; then
-    abort_with_log "Binary not found after update."
-fi
+# ── Install new binary ───────────────────────────────────────
 
-# ── Start service ────────────────────────────────────────────
+install_staged_binary() {
+    install -m 0755 "$STAGED_BIN" "$INSTALL_DIR/skyportd"
+}
+
+run_step "Installing new binary" install_staged_binary
+
+# ── Start & verify with rollback ─────────────────────────────
+
+rollback_daemon() {
+    warn "Rolling back skyportd to previous version..."
+    systemctl stop skyportd 2>/dev/null || true
+    install -m 0755 "$BACKUP_SUBDIR/skyportd" "$INSTALL_DIR/skyportd"
+    if [[ -f "$BACKUP_SUBDIR/skyportd.db" ]]; then
+        rm -f -- "$INSTALL_DIR/skyportd.db" "$INSTALL_DIR/skyportd.db-wal" "$INSTALL_DIR/skyportd.db-shm"
+        local db_file
+        for db_file in "$BACKUP_SUBDIR"/skyportd.db*; do
+            if [[ -f "$db_file" ]]; then
+                cp -p "$db_file" "$INSTALL_DIR/"
+            fi
+        done
+    fi
+    systemctl reset-failed skyportd 2>/dev/null || true
+    systemctl start skyportd || true
+    if service_is_stable; then
+        warn "Rolled back to ${CURRENT_VERSION}. skyportd is running again."
+    else
+        error "Rollback completed, but skyportd still failed to start. Check: journalctl -u skyportd -n 50"
+    fi
+    exit 1
+}
 
 step "Restarting"
 
-start_daemon() {
-    systemctl start skyportd
-}
-
-run_step "Starting skyportd" start_daemon
-
-sleep 3
-if systemctl is-active --quiet skyportd; then
-    success "skyportd is running"
+if [[ "$WAS_ACTIVE" == false ]]; then
+    info "skyportd was stopped before the update and remains stopped."
 else
-    warn "skyportd may still be starting. Check: journalctl -u skyportd -f"
+    trap - ERR
+    systemctl reset-failed skyportd 2>/dev/null || true
+    systemctl start skyportd || true
+
+    if service_is_stable; then
+        success "skyportd is running"
+    else
+        error "New skyportd binary failed to stay active."
+        journalctl -u skyportd -n 20 --no-pager >&2 || true
+        if ask_yes_no "Roll back to ${CURRENT_VERSION}?" "y"; then
+            rollback_daemon
+        else
+            warn "Update kept, but skyportd is not running. Backup: ${BACKUP_SUBDIR}"
+            exit 1
+        fi
+    fi
 fi
 
 NEW_VERSION=$("$INSTALL_DIR/skyportd" --help 2>&1 | head -1 | awk '{print $2}' || echo "unknown")
@@ -158,7 +257,7 @@ echo -e "  ${ORANGE}│${RESET}                                                 
 echo -e "  ${ORANGE}│${RESET}   ${GRAY}Previous:${RESET} ${DIM}${CURRENT_VERSION}${RESET}"
 echo -e "  ${ORANGE}│${RESET}   ${GRAY}Current:${RESET}  ${ORANGE_DARK}${NEW_VERSION}${RESET}"
 echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}   ${GRAY}Backup:${RESET} ${DIM}${INSTALL_DIR}/backups/${RESET}"
+echo -e "  ${ORANGE}│${RESET}   ${GRAY}Backup:${RESET} ${DIM}${BACKUP_SUBDIR}${RESET}"
 echo -e "  ${ORANGE}│${RESET}   ${GRAY}Log:${RESET}    ${DIM}${LOG_FILE}${RESET}"
 echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
 echo -e "  ${ORANGE}╰──────────────────────────────────────────────────────╯${RESET}"

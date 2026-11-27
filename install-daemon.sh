@@ -28,7 +28,7 @@ check_os
 check_disk_space 500 "$INSTALL_DIR"
 
 echo ""
-> "$LOG_FILE"
+install -m 600 /dev/null "$LOG_FILE"
 
 # ── Architecture ─────────────────────────────────────────────
 
@@ -232,11 +232,13 @@ if ask_yes_no "Configure skyportd now?" "y"; then
     CONFIG_TOKEN=$(ask "Configuration token (from panel)")
 
     if [[ -n "$PANEL_URL" && -n "$CONFIG_TOKEN" ]]; then
-        cat > "$INSTALL_DIR/config/local.toml" <<TOML
+        (umask 077 && cat > "$INSTALL_DIR/config/local.toml" <<TOML
 [panel]
 url = "${PANEL_URL}"
 configuration_token = "${CONFIG_TOKEN}"
 TOML
+)
+        chmod 0600 "$INSTALL_DIR/config/local.toml"
         success "Configuration saved."
         info "Starting skyportd..."
         systemctl start skyportd
