@@ -30,7 +30,7 @@ error()   { echo -e "  ${RED}✗${RESET} ${RED}$1${RESET}"; }
 step()    { echo ""; echo -e "  ${ORANGE}─── ${WHITE}$1${RESET}"; echo ""; }
 
 ask() {
-    local prompt="$1" default="$2" __result
+    local prompt="$1" default="${2:-}" __result
     if [[ -n "$default" ]]; then
         echo -ne "  ${ORANGE}›${RESET} ${GRAY}${prompt}${RESET} ${GRAY_DARK}[${ORANGE_DARK}${default}${GRAY_DARK}]${RESET}: " >&2
     else
