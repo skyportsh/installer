@@ -46,6 +46,13 @@ normalize_version() {
     echo "$v"
 }
 
+is_edge_selector() {
+    case "$1" in
+        main | edge | --edge) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 service_is_stable() {
     local i
     for i in 1 2 3 4; do
@@ -83,21 +90,31 @@ LATEST_TAG=$(latest_github_release "skyportsh/skyportd")
 TARGET_TAG=""
 
 if [[ -n "$REQUESTED_VERSION" ]]; then
-    if ! TARGET_TAG=$(normalize_version "$REQUESTED_VERSION"); then
-        error "Invalid version format: $REQUESTED_VERSION"
-        exit 1
+    if is_edge_selector "$REQUESTED_VERSION"; then
+        info "Target: main branch (bleeding edge — build from source)"
+        UPDATE_MODE="source"
+    else
+        if ! TARGET_TAG=$(normalize_version "$REQUESTED_VERSION"); then
+            error "Invalid version format: $REQUESTED_VERSION"
+            exit 1
+        fi
+        info "Target version: $TARGET_TAG"
+        UPDATE_MODE="release"
     fi
-    info "Target version: $TARGET_TAG"
-    UPDATE_MODE="release"
 elif [[ -n "$LATEST_TAG" ]]; then
     info "Latest release: $LATEST_TAG"
     info "Compatibility is checked via protocol_version (app versions between panel and skyportd can differ)."
-    CHOSEN=$(ask "Version to install" "$LATEST_TAG")
-    if ! TARGET_TAG=$(normalize_version "$CHOSEN"); then
-        error "Invalid version format: $CHOSEN"
-        exit 1
+    CHOSEN=$(ask "Version to install (or 'main' for bleeding edge)" "$LATEST_TAG")
+    if is_edge_selector "$CHOSEN"; then
+        info "Target: main branch (bleeding edge — build from source)"
+        UPDATE_MODE="source"
+    else
+        if ! TARGET_TAG=$(normalize_version "$CHOSEN"); then
+            error "Invalid version format: $CHOSEN"
+            exit 1
+        fi
+        UPDATE_MODE="release"
     fi
-    UPDATE_MODE="release"
 else
     info "No stable release found — will build from source."
     UPDATE_MODE="source"
@@ -123,7 +140,9 @@ download_release() {
 }
 
 build_from_source() {
-    DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config >> "$LOG_FILE" 2>&1
+    apt-get update -qq >> "$LOG_FILE" 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config git >> "$LOG_FILE" 2>&1
+    [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
     if ! check_command cargo; then
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
         # shellcheck source=/dev/null
