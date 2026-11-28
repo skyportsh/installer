@@ -388,13 +388,6 @@ configure_env() {
 
     # ASSET_URL ensures assets use the correct public URL
     echo "ASSET_URL=${APP_URL}" >> .env
-
-    # Telemetry
-    if $TELEMETRY_ENABLED; then
-        echo "SKYPORT_TELEMETRY_ENABLED=true" >> .env
-    else
-        echo "SKYPORT_TELEMETRY_ENABLED=false" >> .env
-    fi
 }
 
 run_step "Configuring environment" configure_env
