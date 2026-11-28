@@ -149,9 +149,9 @@ if [[ -d "$INSTALL_DIR/.git" ]]; then
     info "Installation is git-based (bleeding edge)."
     UPDATE_MODE="git"
     git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
-    if [[ -n "$(cd "$INSTALL_DIR" && git status --porcelain --untracked-files=no)" ]]; then
+    if [[ -n "$(cd "$INSTALL_DIR" && git -c core.fileMode=false status --porcelain --untracked-files=no)" ]]; then
         warn "Local tracked files in $INSTALL_DIR have uncommitted modifications:"
-        (cd "$INSTALL_DIR" && git status --short --untracked-files=no)
+        (cd "$INSTALL_DIR" && git -c core.fileMode=false status --short --untracked-files=no)
         error "Commit, stash, or revert local changes before updating."
         exit 1
     fi
@@ -341,7 +341,8 @@ run_step "Clearing caches" clear_caches
 fix_permissions() {
     cd "$INSTALL_DIR"
     chown -R "$PANEL_USER:$PANEL_GROUP" .
-    chmod -R 755 storage bootstrap/cache
+    find storage bootstrap/cache -path 'storage/backups' -prune -o -type d -exec chmod 755 {} +
+    find storage bootstrap/cache -path 'storage/backups' -prune -o -type f -exec chmod 644 {} +
     if [[ -d storage/backups ]]; then
         chmod 700 storage/backups
         chmod 700 "$BACKUP_SUBDIR"

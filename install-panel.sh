@@ -467,7 +467,8 @@ run_step "Reporting install" send_install_telemetry
 set_permissions() {
     cd "$INSTALL_DIR"
     chown -R "$PANEL_USER:$PANEL_GROUP" .
-    chmod -R 755 storage bootstrap/cache
+    find storage bootstrap/cache -type d -exec chmod 755 {} +
+    find storage bootstrap/cache -type f -exec chmod 644 {} +
     if [[ "$DB_CONNECTION" == "sqlite" && -f database/database.sqlite ]]; then
         chown "$PANEL_USER:$PANEL_GROUP" database/database.sqlite
         chmod 664 database/database.sqlite
