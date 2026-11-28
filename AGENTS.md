@@ -18,6 +18,7 @@ Official bash and PHP installation, update, and Pterodactyl migration scripts fo
 The detailed rules live in `.agents/rules/`. Read the relevant file before acting:
 
 - **Migration Security** - [.agents/rules/migration-security.md](.agents/rules/migration-security.md) - Account collision, 2FA preservation, and secret-handling invariants for panel migration scripts
+- **Protocol Versioning** - [.agents/rules/protocol-versioning.md](.agents/rules/protocol-versioning.md) - Decoupled Panel/`skyportd` version messaging and `.env` `APP_VERSION` override handling
 
 ## Universal Rules
 

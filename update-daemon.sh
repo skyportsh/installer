@@ -91,7 +91,7 @@ if [[ -n "$REQUESTED_VERSION" ]]; then
     UPDATE_MODE="release"
 elif [[ -n "$LATEST_TAG" ]]; then
     info "Latest release: $LATEST_TAG"
-    info "The daemon version must match your panel's APP_VERSION."
+    info "Compatibility is checked via protocol_version (app versions between panel and skyportd can differ)."
     CHOSEN=$(ask "Version to install" "$LATEST_TAG")
     if ! TARGET_TAG=$(normalize_version "$CHOSEN"); then
         error "Invalid version format: $CHOSEN"
@@ -103,7 +103,7 @@ else
     UPDATE_MODE="source"
 fi
 
-warn "The panel must run the same version (${TARGET_TAG:-main}), otherwise it cannot manage this node."
+info "Ensure your panel supports this skyportd release's protocol_version (${TARGET_TAG:-main})."
 if ! ask_yes_no "Proceed with update?" "y"; then
     info "Update cancelled."
     exit 0

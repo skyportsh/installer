@@ -397,12 +397,16 @@ else
 fi
 
 NEW_VERSION=$(cd "$INSTALL_DIR" && php artisan tinker --no-interaction --execute "echo config('app.version');" 2>/dev/null || echo "unknown")
+PANEL_PROTOCOL=$(cd "$INSTALL_DIR" && php artisan tinker --no-interaction --execute "echo config('app.protocol_version', '');" 2>/dev/null || true)
 SHIPPED_VERSION=$(composer_version)
+ENV_APP_VERSION=$(read_env APP_VERSION)
 
-if [[ -n "$SHIPPED_VERSION" && "$NEW_VERSION" != "unknown" && "$NEW_VERSION" != "$SHIPPED_VERSION" ]]; then
-    warn "composer.json reports ${SHIPPED_VERSION} while APP_VERSION is ${NEW_VERSION}. Check .env and run: php artisan optimize"
+if [[ -n "$ENV_APP_VERSION" && -n "$SHIPPED_VERSION" && "$ENV_APP_VERSION" != "$SHIPPED_VERSION" ]]; then
+    warn ".env sets APP_VERSION=${ENV_APP_VERSION} while composer.json reports ${SHIPPED_VERSION}. Remove APP_VERSION from .env to follow composer.json, then run: php artisan optimize:clear && systemctl restart skyport-panel"
 fi
-info "Remember to keep all skyportd nodes on version ${NEW_VERSION}."
+if [[ -n "$PANEL_PROTOCOL" ]]; then
+    info "Panel protocol version: v${PANEL_PROTOCOL} (skyportd nodes only need a matching protocol version)."
+fi
 
 # ── Done ─────────────────────────────────────────────────────
 
