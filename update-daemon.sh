@@ -53,6 +53,17 @@ is_edge_selector() {
     esac
 }
 
+read_binary_version() {
+    local version
+    if version=$("$INSTALL_DIR/skyportd" --help 2>/dev/null | awk 'NR==1 && $1 == "skyportd" {print $2}'); then
+        if [[ -n "$version" ]]; then
+            echo "$version"
+            return 0
+        fi
+    fi
+    echo "unknown"
+}
+
 service_is_stable() {
     local i
     for i in 1 2 3 4; do
@@ -69,7 +80,7 @@ if [[ ! -x "$INSTALL_DIR/skyportd" ]]; then
     exit 1
 fi
 
-CURRENT_VERSION=$("$INSTALL_DIR/skyportd" --help 2>&1 | head -1 | awk '{print $2}' || echo "unknown")
+CURRENT_VERSION=$(read_binary_version)
 success "Found skyportd ${CURRENT_VERSION}"
 
 # ── Architecture ─────────────────────────────────────────────
@@ -260,7 +271,7 @@ else
     fi
 fi
 
-NEW_VERSION=$("$INSTALL_DIR/skyportd" --help 2>&1 | head -1 | awk '{print $2}' || echo "unknown")
+NEW_VERSION=$(read_binary_version)
 
 # ── Done ─────────────────────────────────────────────────────
 
