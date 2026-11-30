@@ -168,6 +168,15 @@ build_from_source() {
     cd /
 }
 
+# skyportd shells out to zip/unzip for file manager archive and extract;
+# older installs never received them, so ensure they exist on every update.
+install_runtime_deps() {
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y zip unzip
+}
+
+run_step "Installing runtime dependencies (zip, unzip)" install_runtime_deps
+
 if [[ "$UPDATE_MODE" == "release" ]]; then
     run_step "Downloading ${TARGET_TAG}" download_release
 else

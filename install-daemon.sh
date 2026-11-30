@@ -150,6 +150,14 @@ install_daemon_edge() {
     rm -rf "$build_dir"
 }
 
+# skyportd shells out to zip/unzip for file manager archive and extract.
+install_runtime_deps() {
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y zip unzip
+}
+
+run_step "Installing runtime dependencies (zip, unzip)" install_runtime_deps
+
 if [[ "$CHANNEL" == "stable" ]]; then
     run_step "Downloading skyportd" install_daemon_stable
 else
