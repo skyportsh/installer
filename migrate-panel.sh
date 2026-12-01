@@ -5,34 +5,110 @@ set -euo pipefail
 #  Pterodactyl → Skyport Panel Migration
 # ──────────────────────────────────────────────────────────────
 
-INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ ! -f "$INSTALLER_DIR/lib/ui.sh" ]]; then
-    INSTALLER_DIR=$(mktemp -d)
-    mkdir -p "$INSTALLER_DIR/lib"
-    apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
-    curl -fsSL "https://raw.githubusercontent.com/skyportsh/installer/main/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
-    curl -fsSL "https://raw.githubusercontent.com/skyportsh/installer/main/lib/migrate-data.php" -o "$INSTALLER_DIR/lib/migrate-data.php"
-fi
-source "$INSTALLER_DIR/lib/ui.sh"
-
+TMP_UI_DIR=""
+TMP_WORK_DIR=""
 SKYPORT_DIR="/var/www/skyport"
+VERIFY_CHECKSUM="${SKYPORT_MIGRATE_SHA256:-}"
+UI_CHECKSUM="${SKYPORT_UI_SHA256:-}"
 EXTRA_ARGS=()
 
-for arg in "$@"; do
-    case "$arg" in
+usage() {
+    cat <<'EOF'
+Usage: migrate-panel.sh [OPTIONS]
+
+Options:
+  --overwrite-existing-users     Overwrite colliding Skyport user accounts
+  --verify-checksum <sha256>     Expected SHA-256 digest for lib/migrate-data.php
+  --verify-ui-checksum <sha256>  Expected SHA-256 digest when remotely fetching lib/ui.sh
+  -h, --help                     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --overwrite-existing-users)
-            EXTRA_ARGS+=("$arg")
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+        --verify-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-checksum requires a SHA-256 argument." >&2; exit 1; }
+            VERIFY_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-checksum=*)
+            VERIFY_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        --verify-ui-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-ui-checksum requires a SHA-256 argument." >&2; exit 1; }
+            UI_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-ui-checksum=*)
+            UI_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
             ;;
         *)
-            error "Unknown option: $arg"
-            info "Usage: migrate-panel.sh [--overwrite-existing-users]"
+            echo "Error: Unknown option: $1" >&2
+            usage >&2
             exit 1
             ;;
     esac
 done
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALLER_DIR="$SCRIPT_DIR"
+if [[ ! -f "$INSTALLER_DIR/lib/ui.sh" ]]; then
+    TMP_UI_DIR=$(umask 077 && mktemp -d)
+    chmod 700 "$TMP_UI_DIR"
+    INSTALLER_DIR="$TMP_UI_DIR"
+    mkdir -p "$INSTALLER_DIR/lib"
+    if ! command -v curl >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
+    fi
+    RAW_BASE="https://raw.githubusercontent.com/skyportsh/installer/main"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
+    if [[ -n "$UI_CHECKSUM" ]]; then
+        [[ "$UI_CHECKSUM" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Error: invalid --verify-ui-checksum SHA-256 format." >&2; exit 1; }
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ "$actual_ui_sha" != "${UI_CHECKSUM,,}" ]]; then
+            echo "Error: SHA-256 mismatch for remote lib/ui.sh (expected ${UI_CHECKSUM,,}, got ${actual_ui_sha})." >&2
+            exit 1
+        fi
+    elif curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/SHA256SUMS" -o "$INSTALLER_DIR/SHA256SUMS" 2>/dev/null; then
+        expected_ui_sha=$(tr -d '\r' < "$INSTALLER_DIR/SHA256SUMS" | awk '$2 == "lib/ui.sh" || $2 == "./lib/ui.sh" {print tolower($1); exit}')
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ -z "$expected_ui_sha" || "$actual_ui_sha" != "$expected_ui_sha" ]]; then
+            echo "Error: SHA-256 verification failed for remote lib/ui.sh against published SHA256SUMS." >&2
+            exit 1
+        fi
+    elif [[ "${SKYPORT_REQUIRE_CHECKSUMS:-0}" == "1" ]]; then
+        echo "Error: SKYPORT_REQUIRE_CHECKSUMS=1 is set and no checksum was configured/published for lib/ui.sh." >&2
+        exit 1
+    fi
+fi
+# shellcheck source=lib/ui.sh
+source "$INSTALLER_DIR/lib/ui.sh"
+
+if [[ -n "$VERIFY_CHECKSUM" ]] && ! is_valid_sha256 "$VERIFY_CHECKSUM"; then
+    error "Invalid --verify-checksum value: expected 64 hexadecimal SHA-256 characters."
+    exit 1
+fi
+
 cleanup() {
     rm -f "$SKYPORT_DIR/migrate-data.php" 2>/dev/null || true
+    if [[ -n "$TMP_UI_DIR" && -d "$TMP_UI_DIR" ]]; then
+        rm -rf "$TMP_UI_DIR"
+    fi
+    if [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]]; then
+        rm -rf "$TMP_WORK_DIR"
+    fi
 }
 
 trap cleanup EXIT
@@ -155,13 +231,18 @@ fi
 
 step "Running migration"
 
-MIGRATE_PHP="$INSTALLER_DIR/lib/migrate-data.php"
-if [[ ! -f "$MIGRATE_PHP" ]]; then
-    curl -fsSL "https://raw.githubusercontent.com/skyportsh/installer/main/lib/migrate-data.php" -o "$SKYPORT_DIR/migrate-data.php"
-    MIGRATE_PHP="$SKYPORT_DIR/migrate-data.php"
+MIGRATE_PHP="$SCRIPT_DIR/lib/migrate-data.php"
+if [[ -f "$MIGRATE_PHP" ]]; then
+    if [[ -n "$VERIFY_CHECKSUM" ]]; then
+        verify_sha256 "$MIGRATE_PHP" "$VERIFY_CHECKSUM" "lib/migrate-data.php"
+    fi
 else
-    cp "$MIGRATE_PHP" "$SKYPORT_DIR/migrate-data.php"
+    TMP_WORK_DIR=$(secure_mktemp_dir)
+    MIGRATE_PHP="${TMP_WORK_DIR}/migrate-data.php"
+    curl_https "https://raw.githubusercontent.com/skyportsh/installer/main/lib/migrate-data.php" -o "$MIGRATE_PHP"
+    verify_remote_bootstrap_sha256 "$MIGRATE_PHP" "lib/migrate-data.php" "$VERIFY_CHECKSUM"
 fi
+install -m 0640 "$MIGRATE_PHP" "$SKYPORT_DIR/migrate-data.php"
 
 # Run the PHP migration
 cd "$SKYPORT_DIR"

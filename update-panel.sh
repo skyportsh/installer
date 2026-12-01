@@ -11,21 +11,96 @@ WAS_DOWN=false
 PREVIOUS_COMMIT=""
 BACKUP_SUBDIR=""
 UPDATE_MODE=""
+VERIFY_CHECKSUM="${SKYPORT_PANEL_SHA256:-}"
+UI_CHECKSUM="${SKYPORT_UI_SHA256:-}"
 
 INSTALL_DIR="/var/www/skyport"
 PANEL_USER="www-data"
 PANEL_GROUP="www-data"
 
-INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+usage() {
+    cat <<'EOF'
+Usage: update-panel.sh [OPTIONS]
+
+Options:
+  --verify-checksum <sha256>     Expected SHA-256 digest for the panel release tarball
+  --verify-ui-checksum <sha256>  Expected SHA-256 digest when remotely fetching lib/ui.sh
+  -h, --help                     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --verify-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-checksum requires a SHA-256 argument." >&2; exit 1; }
+            VERIFY_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-checksum=*)
+            VERIFY_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        --verify-ui-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-ui-checksum requires a SHA-256 argument." >&2; exit 1; }
+            UI_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-ui-checksum=*)
+            UI_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALLER_DIR="$SCRIPT_DIR"
 if [[ ! -f "$INSTALLER_DIR/lib/ui.sh" ]]; then
-    TMP_UI_DIR=$(mktemp -d)
+    TMP_UI_DIR=$(umask 077 && mktemp -d)
+    chmod 700 "$TMP_UI_DIR"
     INSTALLER_DIR="$TMP_UI_DIR"
     mkdir -p "$INSTALLER_DIR/lib"
-    apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
-    curl -fsSL "https://raw.githubusercontent.com/skyportsh/installer/main/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
+    if ! command -v curl >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
+    fi
+    RAW_BASE="https://raw.githubusercontent.com/skyportsh/installer/main"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
+    if [[ -n "$UI_CHECKSUM" ]]; then
+        [[ "$UI_CHECKSUM" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Error: invalid --verify-ui-checksum SHA-256 format." >&2; exit 1; }
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ "$actual_ui_sha" != "${UI_CHECKSUM,,}" ]]; then
+            echo "Error: SHA-256 mismatch for remote lib/ui.sh (expected ${UI_CHECKSUM,,}, got ${actual_ui_sha})." >&2
+            exit 1
+        fi
+    elif curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/SHA256SUMS" -o "$INSTALLER_DIR/SHA256SUMS" 2>/dev/null; then
+        expected_ui_sha=$(tr -d '\r' < "$INSTALLER_DIR/SHA256SUMS" | awk '$2 == "lib/ui.sh" || $2 == "./lib/ui.sh" {print tolower($1); exit}')
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ -z "$expected_ui_sha" || "$actual_ui_sha" != "$expected_ui_sha" ]]; then
+            echo "Error: SHA-256 verification failed for remote lib/ui.sh against published SHA256SUMS." >&2
+            exit 1
+        fi
+    elif [[ "${SKYPORT_REQUIRE_CHECKSUMS:-0}" == "1" ]]; then
+        echo "Error: SKYPORT_REQUIRE_CHECKSUMS=1 is set and no checksum was configured/published for lib/ui.sh." >&2
+        exit 1
+    fi
 fi
 # shellcheck source=lib/ui.sh
 source "$INSTALLER_DIR/lib/ui.sh"
+
+if [[ -n "$VERIFY_CHECKSUM" ]] && ! is_valid_sha256 "$VERIFY_CHECKSUM"; then
+    error "Invalid --verify-checksum value: expected 64 hexadecimal SHA-256 characters."
+    exit 1
+fi
 
 # ── Helpers ──────────────────────────────────────────────────
 
@@ -160,6 +235,11 @@ else
     UPDATE_MODE="release"
 fi
 
+if [[ "$UPDATE_MODE" == "git" && -n "$VERIFY_CHECKSUM" ]]; then
+    error "--verify-checksum applies to release-based installations, not git-based installs."
+    exit 1
+fi
+
 LATEST_TAG=$(latest_github_release "skyportsh/panel")
 
 if [[ "$UPDATE_MODE" == "release" && -n "$LATEST_TAG" ]]; then
@@ -271,16 +351,23 @@ pull_code() {
         git reset --hard origin/main
     else
         if [[ -n "$LATEST_TAG" ]]; then
-            local tmp_dir
-            tmp_dir=$(mktemp -d)
-            curl -fsSL --retry 3 "https://github.com/skyportsh/panel/archive/refs/tags/${LATEST_TAG}.tar.gz" \
-                | tar -xz --strip-components=1 -C "$tmp_dir"
-            # Preserve .env, database, storage, and vendor
-            rsync -a --exclude='.env' --exclude='database/database.sqlite' \
-                --exclude='storage/logs' --exclude='storage/backups' \
-                --exclude='vendor' --exclude='node_modules' \
-                "$tmp_dir/" "$INSTALL_DIR/"
-            rm -rf "$tmp_dir"
+            (
+                local tmp_dir tmp_tar tmp_src
+                tmp_dir=$(secure_mktemp_dir)
+                trap 'rm -rf -- "$tmp_dir"' EXIT
+                tmp_tar="${tmp_dir}/panel-${LATEST_TAG}.tar.gz"
+                tmp_src="${tmp_dir}/src"
+                mkdir -p "$tmp_src"
+
+                download_and_verify_github_tarball "skyportsh/panel" "$LATEST_TAG" "$tmp_tar" "$VERIFY_CHECKSUM" "Skyport Panel ${LATEST_TAG}"
+                tar -xzf "$tmp_tar" --strip-components=1 -C "$tmp_src"
+
+                # Preserve .env, database, storage, and vendor
+                rsync -a --exclude='.env' --exclude='database/database.sqlite' \
+                    --exclude='storage/logs' --exclude='storage/backups' \
+                    --exclude='vendor' --exclude='node_modules' \
+                    "$tmp_src/" "$INSTALL_DIR/"
+            )
         else
             error "No release found and not a git installation."
             exit 1

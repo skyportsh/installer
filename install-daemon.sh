@@ -5,14 +5,100 @@ set -euo pipefail
 #  skyportd Daemon Installer
 # ──────────────────────────────────────────────────────────────
 
-INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TMP_UI_DIR=""
+VERIFY_CHECKSUM="${SKYPORTD_SHA256:-}"
+UI_CHECKSUM="${SKYPORT_UI_SHA256:-}"
+
+cleanup_tmp() {
+    if [[ -n "$TMP_UI_DIR" && -d "$TMP_UI_DIR" ]]; then
+        rm -rf "$TMP_UI_DIR"
+    fi
+}
+trap cleanup_tmp EXIT
+
+usage() {
+    cat <<'EOF'
+Usage: install-daemon.sh [OPTIONS]
+
+Options:
+  --verify-checksum <sha256>     Expected SHA-256 digest for the skyportd release binary
+  --verify-ui-checksum <sha256>  Expected SHA-256 digest when remotely fetching lib/ui.sh
+  -h, --help                     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --verify-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-checksum requires a SHA-256 argument." >&2; exit 1; }
+            VERIFY_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-checksum=*)
+            VERIFY_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        --verify-ui-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-ui-checksum requires a SHA-256 argument." >&2; exit 1; }
+            UI_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-ui-checksum=*)
+            UI_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALLER_DIR="$SCRIPT_DIR"
 if [[ ! -f "$INSTALLER_DIR/lib/ui.sh" ]]; then
-    INSTALLER_DIR=$(mktemp -d)
+    TMP_UI_DIR=$(umask 077 && mktemp -d)
+    chmod 700 "$TMP_UI_DIR"
+    INSTALLER_DIR="$TMP_UI_DIR"
     mkdir -p "$INSTALLER_DIR/lib"
-    apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
-    curl -fsSL "https://raw.githubusercontent.com/skyportsh/installer/main/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
+    if ! command -v curl >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
+    fi
+    RAW_BASE="https://raw.githubusercontent.com/skyportsh/installer/main"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
+    if [[ -n "$UI_CHECKSUM" ]]; then
+        [[ "$UI_CHECKSUM" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Error: invalid --verify-ui-checksum SHA-256 format." >&2; exit 1; }
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ "$actual_ui_sha" != "${UI_CHECKSUM,,}" ]]; then
+            echo "Error: SHA-256 mismatch for remote lib/ui.sh (expected ${UI_CHECKSUM,,}, got ${actual_ui_sha})." >&2
+            exit 1
+        fi
+    elif curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/SHA256SUMS" -o "$INSTALLER_DIR/SHA256SUMS" 2>/dev/null; then
+        expected_ui_sha=$(tr -d '\r' < "$INSTALLER_DIR/SHA256SUMS" | awk '$2 == "lib/ui.sh" || $2 == "./lib/ui.sh" {print tolower($1); exit}')
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ -z "$expected_ui_sha" || "$actual_ui_sha" != "$expected_ui_sha" ]]; then
+            echo "Error: SHA-256 verification failed for remote lib/ui.sh against published SHA256SUMS." >&2
+            exit 1
+        fi
+    elif [[ "${SKYPORT_REQUIRE_CHECKSUMS:-0}" == "1" ]]; then
+        echo "Error: SKYPORT_REQUIRE_CHECKSUMS=1 is set and no checksum was configured/published for lib/ui.sh." >&2
+        exit 1
+    fi
 fi
+# shellcheck source=lib/ui.sh
 source "$INSTALLER_DIR/lib/ui.sh"
+
+if [[ -n "$VERIFY_CHECKSUM" ]] && ! is_valid_sha256 "$VERIFY_CHECKSUM"; then
+    error "Invalid --verify-checksum value: expected 64 hexadecimal SHA-256 characters."
+    exit 1
+fi
 
 INSTALL_DIR="/etc/skyportd"
 DAEMON_USER="root"
@@ -75,6 +161,10 @@ if [[ "$CHANNEL_CHOICE" == "2" ]]; then
 else
     CHANNEL="stable"
 fi
+if [[ "$CHANNEL" == "edge" && -n "$VERIFY_CHECKSUM" ]]; then
+    error "--verify-checksum applies to stable release binaries, not bleeding-edge source builds."
+    exit 1
+fi
 success "Channel: $CHANNEL"
 
 # ── Docker ───────────────────────────────────────────────────
@@ -89,7 +179,30 @@ else
     echo ""
     if ask_yes_no "Install Docker?" "y"; then
         install_docker() {
-            curl -fsSL --retry 3 https://get.docker.com | sh
+            # Configure Docker's official signed APT repository rather than piping get.docker.com to sh.
+            # shellcheck source=/dev/null
+            source /etc/os-release
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl gnupg lsb-release
+
+            install_verified_gpg_keyring "https://download.docker.com/linux/${ID}/gpg" "/etc/apt/keyrings/docker.gpg" "Docker APT"
+
+            local arch codename
+            arch=$(dpkg --print-architecture)
+            codename="${VERSION_CODENAME:-$(lsb_release -cs)}"
+            if ! curl_https --head "https://download.docker.com/linux/${ID}/dists/${codename}/Release" >/dev/null 2>&1; then
+                if [[ "$ID" == "debian" ]]; then
+                    codename="bookworm"
+                fi
+            fi
+
+            echo "deb [arch=${arch} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${ID} ${codename} stable" \
+                > /etc/apt/sources.list.d/docker.list
+
+            apt-get update -y
+            DEBIAN_FRONTEND=noninteractive apt-get install -y \
+                docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+            systemctl enable --now docker
         }
         run_step "Installing Docker" install_docker
     else
@@ -119,35 +232,47 @@ install_daemon_stable() {
     local tag
     tag=$(latest_github_release "skyportsh/skyportd")
     if [[ -z "$tag" ]]; then
+        if [[ -n "$VERIFY_CHECKSUM" ]]; then
+            echo "ABORT: No stable release found for skyportsh/skyportd while --verify-checksum was requested." >&2
+            return 1
+        fi
         echo "No stable release found, falling back to main branch." >> "$LOG_FILE"
         install_daemon_edge
         return
     fi
-    local url="https://github.com/skyportsh/skyportd/releases/download/${tag}/${ARTIFACT}"
-    mkdir -p "$INSTALL_DIR"
-    curl -fsSL --retry 3 "$url" -o "$INSTALL_DIR/skyportd"
-    chmod +x "$INSTALL_DIR/skyportd"
+
+    (
+        local tmp_dir tmp_bin
+        tmp_dir=$(secure_mktemp_dir)
+        trap 'rm -rf -- "$tmp_dir"' EXIT
+        tmp_bin="${tmp_dir}/${ARTIFACT}"
+
+        download_and_verify_github_asset "skyportsh/skyportd" "$tag" "$ARTIFACT" "$tmp_bin" "$VERIFY_CHECKSUM" "skyportd ${tag} (${ARTIFACT})"
+        mkdir -p "$INSTALL_DIR"
+        install -m 0755 "$tmp_bin" "$INSTALL_DIR/skyportd"
+    )
 }
 
 install_daemon_edge() {
     # Ensure build tools are available
-    DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config >> "$LOG_FILE" 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config git >> "$LOG_FILE" 2>&1
 
     if ! check_command cargo; then
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+        install_rustup
         # shellcheck source=/dev/null
         source "$HOME/.cargo/env"
     fi
-    local build_dir
-    build_dir=$(mktemp -d)
-    git clone --depth 1 https://github.com/skyportsh/skyportd.git "$build_dir"
-    cd "$build_dir"
-    cargo build --release
-    mkdir -p "$INSTALL_DIR"
-    cp target/release/skyportd "$INSTALL_DIR/skyportd"
-    chmod +x "$INSTALL_DIR/skyportd"
-    cd /
-    rm -rf "$build_dir"
+
+    (
+        local build_dir
+        build_dir=$(secure_mktemp_dir)
+        trap 'rm -rf -- "$build_dir"' EXIT
+        git clone --depth 1 https://github.com/skyportsh/skyportd.git "$build_dir"
+        cd "$build_dir"
+        cargo build --release
+        mkdir -p "$INSTALL_DIR"
+        install -m 0755 target/release/skyportd "$INSTALL_DIR/skyportd"
+    )
 }
 
 # skyportd shells out to zip/unzip for file manager archive and extract.

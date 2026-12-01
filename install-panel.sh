@@ -1,18 +1,104 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ──────────────────────────────────────────────────────────────
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 #  Skyport Panel Installer
-# ──────────────────────────────────────────────────────────────
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TMP_UI_DIR=""
+VERIFY_CHECKSUM="${SKYPORT_PANEL_SHA256:-}"
+UI_CHECKSUM="${SKYPORT_UI_SHA256:-}"
+
+cleanup_tmp() {
+    if [[ -n "$TMP_UI_DIR" && -d "$TMP_UI_DIR" ]]; then
+        rm -rf "$TMP_UI_DIR"
+    fi
+}
+trap cleanup_tmp EXIT
+
+usage() {
+    cat <<'EOF'
+Usage: install-panel.sh [OPTIONS]
+
+Options:
+  --verify-checksum <sha256>     Expected SHA-256 digest for the panel release tarball
+  --verify-ui-checksum <sha256>  Expected SHA-256 digest when remotely fetching lib/ui.sh
+  -h, --help                     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --verify-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-checksum requires a SHA-256 argument." >&2; exit 1; }
+            VERIFY_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-checksum=*)
+            VERIFY_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        --verify-ui-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-ui-checksum requires a SHA-256 argument." >&2; exit 1; }
+            UI_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-ui-checksum=*)
+            UI_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALLER_DIR="$SCRIPT_DIR"
 if [[ ! -f "$INSTALLER_DIR/lib/ui.sh" ]]; then
-    INSTALLER_DIR=$(mktemp -d)
+    TMP_UI_DIR=$(umask 077 && mktemp -d)
+    chmod 700 "$TMP_UI_DIR"
+    INSTALLER_DIR="$TMP_UI_DIR"
     mkdir -p "$INSTALLER_DIR/lib"
-    apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
-    curl -fsSL "https://raw.githubusercontent.com/skyportsh/installer/main/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
+    if ! command -v curl >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
+    fi
+    RAW_BASE="https://raw.githubusercontent.com/skyportsh/installer/main"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
+    if [[ -n "$UI_CHECKSUM" ]]; then
+        [[ "$UI_CHECKSUM" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Error: invalid --verify-ui-checksum SHA-256 format." >&2; exit 1; }
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ "$actual_ui_sha" != "${UI_CHECKSUM,,}" ]]; then
+            echo "Error: SHA-256 mismatch for remote lib/ui.sh (expected ${UI_CHECKSUM,,}, got ${actual_ui_sha})." >&2
+            exit 1
+        fi
+    elif curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/SHA256SUMS" -o "$INSTALLER_DIR/SHA256SUMS" 2>/dev/null; then
+        expected_ui_sha=$(tr -d '\r' < "$INSTALLER_DIR/SHA256SUMS" | awk '$2 == "lib/ui.sh" || $2 == "./lib/ui.sh" {print tolower($1); exit}')
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ -z "$expected_ui_sha" || "$actual_ui_sha" != "$expected_ui_sha" ]]; then
+            echo "Error: SHA-256 verification failed for remote lib/ui.sh against published SHA256SUMS." >&2
+            exit 1
+        fi
+    elif [[ "${SKYPORT_REQUIRE_CHECKSUMS:-0}" == "1" ]]; then
+        echo "Error: SKYPORT_REQUIRE_CHECKSUMS=1 is set and no checksum was configured/published for lib/ui.sh." >&2
+        exit 1
+    fi
 fi
+# shellcheck source=lib/ui.sh
 source "$INSTALLER_DIR/lib/ui.sh"
+
+if [[ -n "$VERIFY_CHECKSUM" ]] && ! is_valid_sha256 "$VERIFY_CHECKSUM"; then
+    error "Invalid --verify-checksum value: expected 64 hexadecimal SHA-256 characters."
+    exit 1
+fi
 
 INSTALL_DIR="/var/www/skyport"
 PANEL_USER="www-data"
@@ -20,7 +106,7 @@ PANEL_GROUP="www-data"
 
 trap 'abort_with_log "Installation failed unexpectedly at line $LINENO."' ERR
 
-# ── Preflight ────────────────────────────────────────────────
+# â”€â”€ Preflight â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 banner "Panel Installer                                         "
 
@@ -30,9 +116,25 @@ check_disk_space 2000 "$INSTALL_DIR"
 check_memory
 
 echo ""
-init_log "skyport-install"
+        local tmp_dir installer_file expected_sig actual_sig
+        tmp_dir=$(secure_mktemp_dir)
+        trap 'rm -rf -- "$tmp_dir"' EXIT
+        installer_file="${tmp_dir}/composer-setup.php"
 
-# ── Existing installation check ──────────────────────────────
+        expected_sig=$(curl_https https://composer.github.io/installer.sig)
+        if [[ ! "$expected_sig" =~ ^[0-9a-fA-F]{96}$ ]]; then
+            echo "Composer installer signature from composer.github.io is missing or malformed." >&2
+            exit 1
+        fi
+        curl_https https://getcomposer.org/installer -o "$installer_file"
+        actual_sig=$(php -r "echo hash_file('sha384', \$argv[1]);" "$installer_file")
+        if [[ "${expected_sig,,}" != "${actual_sig,,}" ]]; then
+            echo "Composer installer SHA-384 signature mismatch (expected ${expected_sig,,}, got ${actual_sig,,})." >&2
+            exit 1
+        fi
+        php "$installer_file" --install-dir=/usr/local/bin --filename=composer
+
+# â”€â”€ Existing installation check â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 if [[ -f "$INSTALL_DIR/artisan" ]]; then
     warn "An existing Skyport installation was found at $INSTALL_DIR."
@@ -47,11 +149,11 @@ if [[ -f "$INSTALL_DIR/artisan" ]]; then
     fi
 fi
 
-# ── Release channel ──────────────────────────────────────────
+# â”€â”€ Release channel â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Release channel"
 
-CHANNEL_CHOICE=$(ask_choice "Which release channel?" "Stable (latest release — recommended)" "Bleeding edge (main branch)")
+CHANNEL_CHOICE=$(ask_choice "Which release channel?" "Stable (latest release â€” recommended)" "Bleeding edge (main branch)")
 if [[ "$CHANNEL_CHOICE" == "2" ]]; then
     CHANNEL="edge"
     warn "Bleeding edge uses the latest commit on main."
@@ -63,9 +165,13 @@ if [[ "$CHANNEL_CHOICE" == "2" ]]; then
 else
     CHANNEL="stable"
 fi
+if [[ "$CHANNEL" == "edge" && -n "$VERIFY_CHECKSUM" ]]; then
+    error "--verify-checksum applies to stable release tarballs, not bleeding-edge git clones."
+    exit 1
+fi
 success "Channel: $CHANNEL"
 
-# ── Domain & SSL ─────────────────────────────────────────────
+# â”€â”€ Domain & SSL â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Web server configuration"
 
@@ -99,7 +205,7 @@ else
     info "Will configure Nginx on port $LISTEN_PORT"
 fi
 
-# ── Database ─────────────────────────────────────────────────
+# â”€â”€ Database â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Database"
 
@@ -141,7 +247,7 @@ else
 fi
 success "Database: $DB_CONNECTION"
 
-# ── Admin user ───────────────────────────────────────────────
+# â”€â”€ Admin user â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Administrator account"
 
@@ -158,14 +264,14 @@ while [[ ${#ADMIN_PASSWORD} -lt 8 ]]; do
 done
 success "Admin: $ADMIN_EMAIL"
 
-# ── Telemetry ─────────────────────────────────────────────
+# â”€â”€ Telemetry â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Telemetry"
 
 info "Skyport can send anonymous telemetry to help improve the project."
 info "This includes:"
-info "  • A download/install count (counted once)"
-info "  • Anonymised error types if the panel encounters issues"
+info "  â€¢ A download/install count (counted once)"
+info "  â€¢ Anonymised error types if the panel encounters issues"
 info "No personal data, server details, or IP addresses are ever sent."
 echo ""
 
@@ -176,7 +282,7 @@ else
 fi
 success "Telemetry: $(if $TELEMETRY_ENABLED; then echo 'enabled'; else echo 'disabled'; fi)"
 
-# ── Confirm ──────────────────────────────────────────────────
+# â”€â”€ Confirm â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Installation summary"
 
@@ -197,7 +303,7 @@ if ! ask_yes_no "Begin installation?" "y"; then
     exit 0
 fi
 
-# ── System packages ──────────────────────────────────────────
+# â”€â”€ System packages â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Installing system dependencies"
 
@@ -222,10 +328,10 @@ install_php_packages() {
         DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common
         add-apt-repository -y ppa:ondrej/php
     else
-        curl -fsSL https://packages.sury.org/php/apt.gpg | gpg --dearmor --yes -o /usr/share/keyrings/sury-php.gpg
+        install_verified_gpg_keyring "https://packages.sury.org/php/apt.gpg" "/usr/share/keyrings/sury-php.gpg" "Sury PHP APT"
         local codename
         codename=$(lsb_release -sc)
-        if ! curl -fsSL --head "https://packages.sury.org/php/dists/${codename}/Release" >/dev/null 2>&1; then
+        if ! curl_https --head "https://packages.sury.org/php/dists/${codename}/Release" >/dev/null 2>&1; then
             codename="bookworm"
         fi
         echo "deb [signed-by=/usr/share/keyrings/sury-php.gpg] https://packages.sury.org/php/ ${codename} main" > /etc/apt/sources.list.d/sury-php.list
@@ -245,35 +351,92 @@ if ! php -v >> "$LOG_FILE" 2>&1; then
     abort_with_log "PHP 8.4 installation failed."
 fi
 
-# ── Composer ─────────────────────────────────────────────────
+# â”€â”€ Composer â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 install_composer() {
     if check_command composer; then return 0; fi
     (
-        local tmp_dir expected_sig actual_sig
-        tmp_dir=$(mktemp -d)
-        chmod 700 "$tmp_dir"
-        trap 'rm -rf "$tmp_dir"' EXIT
-        expected_sig=$(curl -fsSL --retry 3 https://composer.github.io/installer.sig)
-        curl -fsSL --retry 3 https://getcomposer.org/installer -o "$tmp_dir/composer-setup.php"
-        actual_sig=$(php -r 'echo hash_file("sha384", $argv[1]);' "$tmp_dir/composer-setup.php")
-        if [[ -z "$expected_sig" || "$expected_sig" != "$actual_sig" ]]; then
-            echo "Composer installer signature mismatch" >&2
-            return 1
+        local tmp_dir installer_file expected_sig actual_sig
+        tmp_dir=$(secure_mktemp_dir)
+        trap 'rm -rf -- "$tmp_dir"' EXIT
+        installer_file="${tmp_dir}/composer-setup.php"
+
+        expected_sig=$(curl_https https://composer.github.io/installer.sig)
+        if [[ ! "$expected_sig" =~ ^[0-9a-fA-F]{96}$ ]]; then
+            echo "Composer installer signature from composer.github.io is missing or malformed." >&2
+            exit 1
         fi
-        php "$tmp_dir/composer-setup.php" --install-dir=/usr/local/bin --filename=composer
-        rm -rf "$tmp_dir"
+        curl_https https://getcomposer.org/installer -o "$installer_file"
+        actual_sig=$(php -r "echo hash_file('sha384', \$argv[1]);" "$installer_file")
+        if [[ "${expected_sig,,}" != "${actual_sig,,}" ]]; then
+            echo "Composer installer SHA-384 signature mismatch (expected ${expected_sig,,}, got ${actual_sig,,})." >&2
+            exit 1
+        fi
+        php "$installer_file" --install-dir=/usr/local/bin --filename=composer
     )
 }
 
 run_step "Installing Composer" install_composer
 
-# ── Bun ──────────────────────────────────────────────────────
+# â”€â”€ Bun â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 install_bun() {
     if check_command bun; then return 0; fi
-    curl -fsSL --retry 3 https://bun.sh/install | bash
-    [[ -f "$HOME/.bun/bin/bun" ]] && ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
+    # NOTE: https://bun.sh/install does not publish a standalone .sha256 sidecar.
+    # Instead of piping `curl | bash`, download the official GitHub release archive
+    # from oven-sh/bun and verify it against the release's SHASUMS256.txt manifest.
+    local bun_tag bun_arch bun_asset
+    bun_tag=$(latest_github_release "oven-sh/bun")
+    if [[ -z "$bun_tag" ]]; then
+        echo "Failed to resolve latest oven-sh/bun release tag from GitHub API." >&2
+        return 1
+    fi
+
+    bun_arch=$(uname -m)
+    case "$bun_arch" in
+        x86_64)
+            if grep -qiw avx2 /proc/cpuinfo 2>/dev/null; then
+                bun_asset="bun-linux-x64.zip"
+            else
+                bun_asset="bun-linux-x64-baseline.zip"
+            fi
+            ;;
+        aarch64|arm64)
+            bun_asset="bun-linux-aarch64.zip"
+            ;;
+        *)
+            echo "Unsupported architecture for Bun: ${bun_arch}" >&2
+            return 1
+            ;;
+    esac
+
+    (
+        local tmp_dir base_url zip_file sums_file extract_dir bun_bin
+        tmp_dir=$(secure_mktemp_dir)
+        trap 'rm -rf -- "$tmp_dir"' EXIT
+        base_url="https://github.com/oven-sh/bun/releases/download/${bun_tag}"
+        zip_file="${tmp_dir}/${bun_asset}"
+        sums_file="${tmp_dir}/SHASUMS256.txt"
+        extract_dir="${tmp_dir}/extract"
+
+        curl_https "${base_url}/${bun_asset}" -o "$zip_file"
+        curl_https "${base_url}/SHASUMS256.txt" -o "$sums_file"
+        verify_sha256_from_sums "$zip_file" "$sums_file" "$bun_asset" "Bun ${bun_tag} (${bun_asset})"
+
+        mkdir -p "$extract_dir"
+        unzip -q -o "$zip_file" -d "$extract_dir"
+        bun_bin="${extract_dir}/${bun_asset%.zip}/bun"
+        if [[ ! -f "$bun_bin" ]]; then
+            echo "Extracted Bun binary not found at ${bun_bin}." >&2
+            exit 1
+        fi
+
+        install -d -m 0755 "$HOME/.bun/bin" /usr/local/bin
+        install -m 0755 "$bun_bin" "$HOME/.bun/bin/bun"
+        ln -sf "$HOME/.bun/bin/bun" "$HOME/.bun/bin/bunx"
+        ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bun
+        ln -sf "$HOME/.bun/bin/bun" /usr/local/bin/bunx
+    )
 }
 
 run_step "Installing Bun" install_bun
@@ -283,7 +446,7 @@ if ! check_command bun; then
     abort_with_log "Bun installation failed."
 fi
 
-# ── Node.js (for SSR) ───────────────────────────────────────
+# â”€â”€ Node.js (for SSR) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 install_node() {
     local need_install=true
@@ -297,15 +460,24 @@ install_node() {
         fi
     fi
     if $need_install; then
-        curl -fsSL --retry 3 https://deb.nodesource.com/setup_22.x | bash -
+        # Configure NodeSource's signed APT keyring directly instead of piping setup_22.x to bash.
+        install_verified_gpg_keyring "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key" "/etc/apt/keyrings/nodesource.gpg" "NodeSource APT"
+        echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
+            > /etc/apt/sources.list.d/nodesource.list
+        cat > /etc/apt/preferences.d/nodesource <<'PIN'
+Package: nodejs
+Pin: origin deb.nodesource.com
+Pin-Priority: 1001
+PIN
+        apt-get update -y
         DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
     fi
 }
 
-warn "Installing Node.js from source — this may take a while."
+info "Configuring NodeSource signed APT repository for Node.js 22..."
 run_step "Installing Node.js (SSR runtime)" install_node
 
-# ── Download panel ───────────────────────────────────────────
+# â”€â”€ Download panel â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Downloading Skyport Panel"
 
@@ -317,22 +489,31 @@ download_panel() {
         local tag
         tag=$(latest_github_release "skyportsh/panel")
         if [[ -n "$tag" ]]; then
-            curl -fsSL --retry 3 "https://github.com/skyportsh/panel/archive/refs/tags/${tag}.tar.gz" \
-                | tar -xz --strip-components=1 -C "$INSTALL_DIR"
+            (
+                local tmp_dir tmp_tar
+                tmp_dir=$(secure_mktemp_dir)
+                trap 'rm -rf -- "$tmp_dir"' EXIT
+                tmp_tar="${tmp_dir}/panel-${tag}.tar.gz"
+                download_and_verify_github_tarball "skyportsh/panel" "$tag" "$tmp_tar" "$VERIFY_CHECKSUM" "Skyport Panel ${tag}"
+                tar -xzf "$tmp_tar" --strip-components=1 -C "$INSTALL_DIR"
+            )
             return 0
+        elif [[ -n "$VERIFY_CHECKSUM" ]]; then
+            echo "ABORT: No stable release found for skyportsh/panel while --verify-checksum was requested." >&2
+            return 1
         fi
     fi
-    # Edge channel or no stable release — clone main
+    # Edge channel or no stable release â€” clone main over TLS
     git clone --depth 1 https://github.com/skyportsh/panel.git "$INSTALL_DIR"
 }
 
 run_step "Downloading panel ($CHANNEL)" download_panel
 
 if [[ ! -f "$INSTALL_DIR/artisan" ]]; then
-    abort_with_log "Panel download failed — artisan file not found."
+    abort_with_log "Panel download failed â€” artisan file not found."
 fi
 
-# ── Install dependencies ─────────────────────────────────────
+# â”€â”€ Install dependencies â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Installing application dependencies"
 
@@ -349,7 +530,7 @@ install_js_deps() {
 run_step "Installing PHP dependencies" install_php_deps
 run_step "Installing JS dependencies" install_js_deps
 
-# ── Configure environment ────────────────────────────────────
+# â”€â”€ Configure environment â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Configuring application"
 
@@ -399,7 +580,7 @@ configure_env() {
 
 run_step "Configuring environment" configure_env
 
-# ── Database & Assets ────────────────────────────────────────
+# â”€â”€ Database & Assets â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 run_migrations() {
     cd "$INSTALL_DIR"
@@ -428,7 +609,7 @@ run_step "Generating route bindings" generate_wayfinder
 run_step "Building frontend assets (this takes a minute)" build_assets || abort_with_log "Asset build failed."
 run_step "Creating admin user" create_admin_user
 
-# ── Telemetry seed ────────────────────────────────────────
+# â”€â”€ Telemetry seed â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 configure_telemetry() {
     cd "$INSTALL_DIR"
@@ -462,7 +643,7 @@ send_install_telemetry() {
 
 run_step "Reporting install" send_install_telemetry
 
-# ── Permissions ──────────────────────────────────────────────
+# â”€â”€ Permissions â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 set_permissions() {
     cd "$INSTALL_DIR"
@@ -483,7 +664,7 @@ set_permissions() {
 
 run_step "Setting file permissions" set_permissions
 
-# ── SSL / Certbot ────────────────────────────────────────────
+# â”€â”€ SSL / Certbot â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 if $USE_SSL; then
     step "Setting up SSL"
@@ -503,7 +684,7 @@ if $USE_SSL; then
     run_step "Obtaining Let's Encrypt certificate" obtain_certificate || abort_with_log "Failed to obtain SSL certificate. Make sure $FQDN points to this server and port 80 is open."
 fi
 
-# ── Nginx ────────────────────────────────────────────────────
+# â”€â”€ Nginx â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Configuring Nginx"
 
@@ -575,7 +756,7 @@ NGINX_CONF
 
 run_step "Configuring Nginx" configure_nginx || abort_with_log "Nginx configuration failed."
 
-# ── Systemd services ─────────────────────────────────────────
+# â”€â”€ Systemd services â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 step "Creating systemd services"
 
@@ -634,9 +815,26 @@ RestartSec=5
 WantedBy=multi-user.target
 SERVICE
 
+    cat > /etc/systemd/system/skyport-scheduler.service <<SERVICE
+[Unit]
+Description=Skyport Laravel Scheduler
+After=network.target skyport-panel.service
+
+[Service]
+User=${PANEL_USER}
+Group=${PANEL_GROUP}
+WorkingDirectory=${INSTALL_DIR}
+ExecStart=/usr/bin/php artisan schedule:work
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+
     systemctl daemon-reload
-    systemctl enable skyport-panel skyport-queue skyport-ssr
-    systemctl restart skyport-panel skyport-queue skyport-ssr
+    systemctl enable skyport-panel skyport-queue skyport-ssr skyport-scheduler
+    systemctl restart skyport-panel skyport-queue skyport-ssr skyport-scheduler
 }
 
 run_step "Creating and starting services" create_services
@@ -646,7 +844,7 @@ sleep 3
 
 # Verify services
 FAILED_SERVICES=""
-for svc in skyport-panel skyport-queue skyport-ssr; do
+for svc in skyport-panel skyport-queue skyport-ssr skyport-scheduler; do
     if ! systemctl is-active --quiet "$svc"; then
         FAILED_SERVICES="$FAILED_SERVICES $svc"
     fi
@@ -659,26 +857,27 @@ else
     success "All services are running"
 fi
 
-# ── Done ─────────────────────────────────────────────────────
+# â”€â”€ Done â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 trap - ERR
 
 step "Installation complete"
 
 echo ""
-echo -e "  ${ORANGE}╭──────────────────────────────────────────────────────╮${RESET}"
-echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}   ${WHITE}Skyport Panel is now running!${RESET}                      ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}   ${GRAY}URL:${RESET}   ${ORANGE_DARK}${APP_URL}${RESET}"
-echo -e "  ${ORANGE}│${RESET}   ${GRAY}Admin:${RESET} ${ORANGE_DARK}${ADMIN_EMAIL}${RESET}"
-echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}   ${GRAY}Services:${RESET}                                          ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}     ${DIM}systemctl status skyport-panel${RESET}                 ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}     ${DIM}systemctl status skyport-queue${RESET}                 ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}     ${DIM}systemctl status skyport-ssr${RESET}                   ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}   ${GRAY}Logs:${RESET} ${DIM}${LOG_FILE}${RESET}"
-echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}╰──────────────────────────────────────────────────────╯${RESET}"
+echo -e "  ${ORANGE}â•­â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â•®${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}                                                      ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}   ${WHITE}Skyport Panel is now running!${RESET}                      ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}                                                      ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}   ${GRAY}URL:${RESET}   ${ORANGE_DARK}${APP_URL}${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}   ${GRAY}Admin:${RESET} ${ORANGE_DARK}${ADMIN_EMAIL}${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}                                                      ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}   ${GRAY}Services:${RESET}                                          ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}     ${DIM}systemctl status skyport-panel${RESET}                 ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}     ${DIM}systemctl status skyport-queue${RESET}                 ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}     ${DIM}systemctl status skyport-ssr${RESET}                   ${ORANGE}â”‚${RESET}
+  ${ORANGE}â”‚${RESET}     ${DIM}systemctl status skyport-scheduler${RESET}             ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}                                                      ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}   ${GRAY}Logs:${RESET} ${DIM}${LOG_FILE}${RESET}"
+echo -e "  ${ORANGE}â”‚${RESET}                                                      ${ORANGE}â”‚${RESET}"
+echo -e "  ${ORANGE}â•°â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â•¯${RESET}"
 echo ""

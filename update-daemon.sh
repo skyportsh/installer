@@ -7,26 +7,120 @@ set -euo pipefail
 
 TMP_UI_DIR=""
 TMP_WORK_DIR=""
+VERIFY_CHECKSUM="${SKYPORTD_SHA256:-}"
+UI_CHECKSUM="${SKYPORT_UI_SHA256:-}"
+REQUESTED_VERSION=""
 
 cleanup_tmp() {
-    [[ -n "$TMP_UI_DIR" && -d "$TMP_UI_DIR" ]] && rm -rf "$TMP_UI_DIR"
-    [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]] && rm -rf "$TMP_WORK_DIR"
+    if [[ -n "$TMP_UI_DIR" && -d "$TMP_UI_DIR" ]]; then
+        rm -rf "$TMP_UI_DIR"
+    fi
+    if [[ -n "$TMP_WORK_DIR" && -d "$TMP_WORK_DIR" ]]; then
+        rm -rf "$TMP_WORK_DIR"
+    fi
 }
 trap cleanup_tmp EXIT
 
-INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+usage() {
+    cat <<'EOF'
+Usage: update-daemon.sh [OPTIONS] [VERSION|main|edge]
+
+Options:
+  --verify-checksum <sha256>     Expected SHA-256 digest for the skyportd release binary
+  --verify-ui-checksum <sha256>  Expected SHA-256 digest when remotely fetching lib/ui.sh
+  --edge                         Build latest main branch from source
+  -h, --help                     Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --verify-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-checksum requires a SHA-256 argument." >&2; exit 1; }
+            VERIFY_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-checksum=*)
+            VERIFY_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        --verify-ui-checksum)
+            [[ $# -ge 2 ]] || { echo "Error: --verify-ui-checksum requires a SHA-256 argument." >&2; exit 1; }
+            UI_CHECKSUM="$2"
+            shift 2
+            ;;
+        --verify-ui-checksum=*)
+            UI_CHECKSUM="${1#*=}"
+            shift
+            ;;
+        --edge)
+            REQUESTED_VERSION="--edge"
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "Error: Unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+        *)
+            if [[ -z "$REQUESTED_VERSION" ]]; then
+                REQUESTED_VERSION="$1"
+                shift
+            else
+                echo "Error: Unexpected positional argument: $1" >&2
+                usage >&2
+                exit 1
+            fi
+            ;;
+    esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALLER_DIR="$SCRIPT_DIR"
 if [[ ! -f "$INSTALLER_DIR/lib/ui.sh" ]]; then
-    TMP_UI_DIR=$(mktemp -d)
+    TMP_UI_DIR=$(umask 077 && mktemp -d)
+    chmod 700 "$TMP_UI_DIR"
     INSTALLER_DIR="$TMP_UI_DIR"
     mkdir -p "$INSTALLER_DIR/lib"
-    apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
-    curl -fsSL "https://raw.githubusercontent.com/skyportsh/installer/main/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
+    if ! command -v curl >/dev/null 2>&1; then
+        apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq curl >/dev/null 2>&1
+    fi
+    RAW_BASE="https://raw.githubusercontent.com/skyportsh/installer/main"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/lib/ui.sh" -o "$INSTALLER_DIR/lib/ui.sh"
+    if [[ -n "$UI_CHECKSUM" ]]; then
+        [[ "$UI_CHECKSUM" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Error: invalid --verify-ui-checksum SHA-256 format." >&2; exit 1; }
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ "$actual_ui_sha" != "${UI_CHECKSUM,,}" ]]; then
+            echo "Error: SHA-256 mismatch for remote lib/ui.sh (expected ${UI_CHECKSUM,,}, got ${actual_ui_sha})." >&2
+            exit 1
+        fi
+    elif curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 \
+        "${RAW_BASE}/SHA256SUMS" -o "$INSTALLER_DIR/SHA256SUMS" 2>/dev/null; then
+        expected_ui_sha=$(tr -d '\r' < "$INSTALLER_DIR/SHA256SUMS" | awk '$2 == "lib/ui.sh" || $2 == "./lib/ui.sh" {print tolower($1); exit}')
+        actual_ui_sha=$(sha256sum "$INSTALLER_DIR/lib/ui.sh" | awk '{print tolower($1)}')
+        if [[ -z "$expected_ui_sha" || "$actual_ui_sha" != "$expected_ui_sha" ]]; then
+            echo "Error: SHA-256 verification failed for remote lib/ui.sh against published SHA256SUMS." >&2
+            exit 1
+        fi
+    elif [[ "${SKYPORT_REQUIRE_CHECKSUMS:-0}" == "1" ]]; then
+        echo "Error: SKYPORT_REQUIRE_CHECKSUMS=1 is set and no checksum was configured/published for lib/ui.sh." >&2
+        exit 1
+    fi
 fi
 # shellcheck source=lib/ui.sh
 source "$INSTALLER_DIR/lib/ui.sh"
 
+if [[ -n "$VERIFY_CHECKSUM" ]] && ! is_valid_sha256 "$VERIFY_CHECKSUM"; then
+    error "Invalid --verify-checksum value: expected 64 hexadecimal SHA-256 characters."
+    exit 1
+fi
+
 INSTALL_DIR="/etc/skyportd"
-REQUESTED_VERSION="${1:-}"
 
 trap 'abort_with_log "Update failed at line $LINENO."' ERR
 
@@ -130,6 +224,11 @@ else
     UPDATE_MODE="source"
 fi
 
+if [[ "$UPDATE_MODE" == "source" && -n "$VERIFY_CHECKSUM" ]]; then
+    error "--verify-checksum applies to stable release binaries, not bleeding-edge source builds."
+    exit 1
+fi
+
 info "Ensure your panel supports this skyportd release's protocol_version (${TARGET_TAG:-main})."
 if ! ask_yes_no "Proceed with update?" "y"; then
     info "Update cancelled."
@@ -140,12 +239,11 @@ fi
 
 step "Downloading update"
 
-TMP_WORK_DIR=$(mktemp -d)
+TMP_WORK_DIR=$(secure_mktemp_dir)
 STAGED_BIN="$TMP_WORK_DIR/skyportd"
 
 download_release() {
-    curl -fsSL --retry 3 "https://github.com/skyportsh/skyportd/releases/download/${TARGET_TAG}/${ARTIFACT}" \
-        -o "$STAGED_BIN"
+    download_and_verify_github_asset "skyportsh/skyportd" "$TARGET_TAG" "$ARTIFACT" "$STAGED_BIN" "$VERIFY_CHECKSUM" "skyportd ${TARGET_TAG} (${ARTIFACT})"
     chmod +x "$STAGED_BIN"
 }
 
@@ -154,7 +252,7 @@ build_from_source() {
     DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config git >> "$LOG_FILE" 2>&1
     [[ -f "$HOME/.cargo/env" ]] && source "$HOME/.cargo/env"
     if ! check_command cargo; then
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+        install_rustup
         # shellcheck source=/dev/null
         source "$HOME/.cargo/env"
     fi
