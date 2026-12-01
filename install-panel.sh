@@ -30,7 +30,7 @@ check_disk_space 2000 "$INSTALL_DIR"
 check_memory
 
 echo ""
-> "$LOG_FILE"
+init_log "skyport-install"
 
 # ── Existing installation check ──────────────────────────────
 

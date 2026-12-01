@@ -14,7 +14,22 @@ RESET='\033[0m'
 RED='\033[38;2;220;50;50m'
 GREEN='\033[38;2;80;200;120m'
 
-LOG_FILE="/tmp/skyport-install.log"
+LOG_FILE="${LOG_FILE:-}"
+
+init_log() {
+    local prefix="${1:-skyport-install}"
+    LOG_FILE=$(mktemp "/tmp/${prefix}.XXXXXXXXXX.log")
+    chmod 600 "$LOG_FILE"
+}
+
+_ensure_log_file() {
+    if [[ -z "${LOG_FILE:-}" ]]; then
+        init_log
+    elif [[ -L "$LOG_FILE" || -d "$LOG_FILE" ]]; then
+        error "Refusing unsafe log path: $LOG_FILE"
+        exit 1
+    fi
+}
 
 banner() {
     clear 2>/dev/null || true
@@ -88,13 +103,14 @@ spinner() {
     if [[ $exit_code -eq 0 ]]; then
         success "$label"
     else
-        error "$label — check $LOG_FILE for details"
+        error "$label — check ${LOG_FILE:-log} for details"
     fi
     return $exit_code
 }
 
 run_step() {
     local label="$1"; shift
+    _ensure_log_file
     echo "=== [$(date '+%H:%M:%S')] $label ===" >> "$LOG_FILE"
     "$@" >> "$LOG_FILE" 2>&1 &
     spinner $! "$label"
@@ -103,6 +119,7 @@ run_step() {
 # Retry a command up to N times with delay
 retry() {
     local attempts="$1" delay="$2" label="$3"; shift 3
+    _ensure_log_file
     local i
     for ((i=1; i<=attempts; i++)); do
         if "$@" >> "$LOG_FILE" 2>&1; then
@@ -118,6 +135,7 @@ retry() {
 
 run_step_retry() {
     local label="$1" attempts="$2" delay="$3"; shift 3
+    _ensure_log_file
     echo "=== [$(date '+%H:%M:%S')] $label (up to $attempts attempts) ===" >> "$LOG_FILE"
     retry "$attempts" "$delay" "$label" "$@" &
     spinner $! "$label"
@@ -126,12 +144,14 @@ run_step_retry() {
 abort_with_log() {
     echo ""
     error "$1"
-    error "See $LOG_FILE for full details."
-    echo ""
-    echo -e "  ${DIM}Last 15 lines of log:${RESET}"
-    tail -15 "$LOG_FILE" 2>/dev/null | while IFS= read -r line; do
-        echo -e "  ${GRAY_DARK}│${RESET} ${DIM}$line${RESET}"
-    done
+    if [[ -n "${LOG_FILE:-}" && -f "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
+        error "See $LOG_FILE for full details."
+        echo ""
+        echo -e "  ${DIM}Last 15 lines of log:${RESET}"
+        tail -15 "$LOG_FILE" 2>/dev/null | while IFS= read -r line; do
+            echo -e "  ${GRAY_DARK}│${RESET} ${DIM}$line${RESET}"
+        done
+    fi
     echo ""
     exit 1
 }

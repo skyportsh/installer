@@ -28,7 +28,7 @@ check_os
 check_disk_space 500 "$INSTALL_DIR"
 
 echo ""
-install -m 600 /dev/null "$LOG_FILE"
+init_log "skyport-install"
 
 # ── Architecture ─────────────────────────────────────────────
 

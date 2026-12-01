@@ -16,7 +16,6 @@ fi
 source "$INSTALLER_DIR/lib/ui.sh"
 
 SKYPORT_DIR="/var/www/skyport"
-LOG_FILE="/tmp/skyport-migrate.log"
 EXTRA_ARGS=()
 
 for arg in "$@"; do
@@ -46,7 +45,7 @@ banner "Pterodactyl → Skyport Migration                         "
 check_root
 
 echo ""
-install -m 600 /dev/null "$LOG_FILE"
+init_log "skyport-migrate"
 
 # ── Detect Pterodactyl ───────────────────────────────────────
 

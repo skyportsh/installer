@@ -26,7 +26,6 @@ fi
 source "$INSTALLER_DIR/lib/ui.sh"
 
 INSTALL_DIR="/etc/skyportd"
-LOG_FILE="/tmp/skyport-update.log"
 REQUESTED_VERSION="${1:-}"
 
 trap 'abort_with_log "Update failed at line $LINENO."' ERR
@@ -35,7 +34,7 @@ banner "Daemon Updater                                          "
 
 check_root
 echo ""
-install -m 600 /dev/null "$LOG_FILE"
+init_log "skyport-update"
 
 # ── Helpers ──────────────────────────────────────────────────
 

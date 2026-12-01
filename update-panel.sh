@@ -15,7 +15,6 @@ UPDATE_MODE=""
 INSTALL_DIR="/var/www/skyport"
 PANEL_USER="www-data"
 PANEL_GROUP="www-data"
-LOG_FILE="/tmp/skyport-update.log"
 
 INSTALLER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ ! -f "$INSTALLER_DIR/lib/ui.sh" ]]; then
@@ -125,7 +124,7 @@ banner "Panel Updater                                           "
 
 check_root
 echo ""
-install -m 600 /dev/null "$LOG_FILE"
+init_log "skyport-update"
 
 # ── Check installation ───────────────────────────────────────
 
