@@ -249,17 +249,21 @@ fi
 
 install_composer() {
     if check_command composer; then return 0; fi
-    local expected_sig actual_sig
-    expected_sig=$(curl -fsSL --retry 3 https://composer.github.io/installer.sig)
-    curl -fsSL --retry 3 https://getcomposer.org/installer -o /tmp/composer-setup.php
-    actual_sig=$(php -r "echo hash_file('sha384', '/tmp/composer-setup.php');")
-    if [[ "$expected_sig" != "$actual_sig" ]]; then
-        echo "Composer installer signature mismatch" >&2
-        rm -f /tmp/composer-setup.php
-        return 1
-    fi
-    php /tmp/composer-setup.php --install-dir=/usr/local/bin --filename=composer
-    rm -f /tmp/composer-setup.php
+    (
+        local tmp_dir expected_sig actual_sig
+        tmp_dir=$(mktemp -d)
+        chmod 700 "$tmp_dir"
+        trap 'rm -rf "$tmp_dir"' EXIT
+        expected_sig=$(curl -fsSL --retry 3 https://composer.github.io/installer.sig)
+        curl -fsSL --retry 3 https://getcomposer.org/installer -o "$tmp_dir/composer-setup.php"
+        actual_sig=$(php -r 'echo hash_file("sha384", $argv[1]);' "$tmp_dir/composer-setup.php")
+        if [[ -z "$expected_sig" || "$expected_sig" != "$actual_sig" ]]; then
+            echo "Composer installer signature mismatch" >&2
+            return 1
+        fi
+        php "$tmp_dir/composer-setup.php" --install-dir=/usr/local/bin --filename=composer
+        rm -rf "$tmp_dir"
+    )
 }
 
 run_step "Installing Composer" install_composer
