@@ -352,7 +352,8 @@ step "Configuring application"
 configure_env() {
     cd "$INSTALL_DIR"
 
-    cp .env.example .env
+    install -m 600 .env.example .env
+    chmod 600 .env
     php artisan key:generate --no-interaction --force
 
     local env_args=(--url="$APP_URL" --db-connection="$DB_CONNECTION")
@@ -388,6 +389,8 @@ configure_env() {
 
     # ASSET_URL ensures assets use the correct public URL
     echo "ASSET_URL=${APP_URL}" >> .env
+
+    chmod 600 .env
 }
 
 run_step "Configuring environment" configure_env
@@ -460,6 +463,10 @@ run_step "Reporting install" send_install_telemetry
 set_permissions() {
     cd "$INSTALL_DIR"
     chown -R "$PANEL_USER:$PANEL_GROUP" .
+    if [[ -f .env ]]; then
+        chown "$PANEL_USER:$PANEL_GROUP" .env
+        chmod 600 .env
+    fi
     find storage bootstrap/cache -type d -exec chmod 755 {} +
     find storage bootstrap/cache -type f -exec chmod 644 {} +
     if [[ "$DB_CONNECTION" == "sqlite" && -f database/database.sqlite ]]; then

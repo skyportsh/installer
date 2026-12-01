@@ -71,6 +71,7 @@ rollback_code() {
         cp -Rp "$BACKUP_SUBDIR/ssr" "$INSTALL_DIR/bootstrap/ssr"
     fi
     chown -R "$PANEL_USER:$PANEL_GROUP" "$INSTALL_DIR" 2>/dev/null || true
+    chmod 600 "$INSTALL_DIR/.env" 2>/dev/null || true
     php artisan optimize:clear >> "$LOG_FILE" 2>&1 || true
     go_online
 }
@@ -191,9 +192,11 @@ BACKUP_SUBDIR="$INSTALL_DIR/storage/backups/${TIMESTAMP}"
 backup_panel() {
     cd "$INSTALL_DIR"
     (umask 077 && mkdir -p "$BACKUP_SUBDIR")
-    chmod 700 "$BACKUP_SUBDIR"
+    chmod 700 "$INSTALL_DIR/storage/backups" "$BACKUP_SUBDIR"
 
+    chmod 600 .env
     cp -p .env "$BACKUP_SUBDIR/env"
+    chmod 600 "$BACKUP_SUBDIR/env"
     [[ -n "$PREVIOUS_COMMIT" ]] && printf '%s\n' "$PREVIOUS_COMMIT" > "$BACKUP_SUBDIR/commit"
     [[ -d public/build ]] && cp -Rp public/build "$BACKUP_SUBDIR/build"
     [[ -d bootstrap/ssr ]] && cp -Rp bootstrap/ssr "$BACKUP_SUBDIR/ssr"
@@ -341,13 +344,15 @@ run_step "Clearing caches" clear_caches
 fix_permissions() {
     cd "$INSTALL_DIR"
     chown -R "$PANEL_USER:$PANEL_GROUP" .
+    if [[ -f .env ]]; then
+        chown "$PANEL_USER:$PANEL_GROUP" .env
+        chmod 600 .env
+    fi
     find storage bootstrap/cache -path 'storage/backups' -prune -o -type d -exec chmod 755 {} +
     find storage bootstrap/cache -path 'storage/backups' -prune -o -type f -exec chmod 644 {} +
     if [[ -d storage/backups ]]; then
-        chmod 700 storage/backups
-        chmod 700 "$BACKUP_SUBDIR"
-        chmod 600 "$BACKUP_SUBDIR"/env 2>/dev/null || true
-        chmod 600 "$BACKUP_SUBDIR"/database.* 2>/dev/null || true
+        find storage/backups -type d -exec chmod 700 {} +
+        find storage/backups -type f \( -name 'env' -o -name '.env' -o -name '.env.*' -o -name 'database.*' \) -exec chmod 600 {} +
     fi
     if [[ -f database/database.sqlite ]]; then
         chown "$PANEL_USER:$PANEL_GROUP" database database/database.sqlite
