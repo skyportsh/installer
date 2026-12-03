@@ -204,6 +204,10 @@ if (! function_exists('skyport_evict_user_sessions_and_tokens')) {
                 ->delete();
         }
 
+        if (Schema::hasTable('api_keys') && Schema::hasColumn('api_keys', 'user_id')) {
+            DB::table('api_keys')->where('user_id', $userId)->delete();
+        }
+
         if (Schema::hasTable('password_reset_tokens')) {
             DB::table('password_reset_tokens')->whereRaw('LOWER(TRIM(email)) = ?', [$normalizedEmail])->delete();
         }
