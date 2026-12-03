@@ -676,3 +676,246 @@ verify_remote_bootstrap_sha256() {
         exit 0
     )
 }
+
+# ──────────────────────────────────────────────────────────────
+#  Skyport Panel (Laravel for Rust) helpers, shared by install-panel.sh and update-panel.sh
+# ──────────────────────────────────────────────────────────────
+
+PANEL_REPO="skyportsh/panel"
+PANEL_PORT=8000
+
+# The release asset for this machine, such as skyport-panel-linux-x86_64.tar.gz.
+panel_release_artifact() {
+    case "$(uname -m)" in
+        x86_64)        echo "skyport-panel-linux-x86_64.tar.gz" ;;
+        aarch64|arm64) echo "skyport-panel-linux-aarch64.tar.gz" ;;
+        *)
+            echo "Unsupported architecture for Skyport Panel: $(uname -m) (supported: x86_64, aarch64)" >&2
+            return 1 ;;
+    esac
+}
+
+# Download a panel release, verify its SHA-256 (fail-closed) and unpack it into dest_dir.
+# The tarball unpacks to skyport-panel/: the binary, public/, resources/views/, storage/,
+# database/, .env.example and VERSION.
+fetch_panel_release() {
+    local tag="$1" dest_dir="$2" checksum="${3:-}"
+    local artifact
+    artifact=$(panel_release_artifact) || return 1
+    (
+        local tmp_dir tmp_tar
+        tmp_dir=$(secure_mktemp_dir)
+        trap 'rm -rf -- "$tmp_dir"' EXIT
+        tmp_tar="${tmp_dir}/${artifact}"
+        download_and_verify_github_asset "$PANEL_REPO" "$tag" "$artifact" "$tmp_tar" "$checksum" "Skyport Panel ${tag} (${artifact})"
+        mkdir -p "$dest_dir"
+        tar -xzf "$tmp_tar" --strip-components=1 --no-same-owner -C "$dest_dir"
+        if [[ ! -x "$dest_dir/skyport-panel" ]]; then
+            echo "The release ${tag} has no skyport-panel binary." >&2
+            exit 1
+        fi
+    )
+}
+
+# Install Bun from the verified oven-sh/bun GitHub release (never curl | bash).
+install_bun() {
+    if check_command bun; then return 0; fi
+    local bun_tag bun_asset
+    bun_tag=$(latest_github_release "oven-sh/bun")
+    if [[ -z "$bun_tag" ]]; then
+        echo "Failed to resolve latest oven-sh/bun release tag from GitHub API." >&2
+        return 1
+    fi
+    case "$(uname -m)" in
+        x86_64)
+            if grep -qiw avx2 /proc/cpuinfo 2>/dev/null; then
+                bun_asset="bun-linux-x64.zip"
+            else
+                bun_asset="bun-linux-x64-baseline.zip"
+            fi ;;
+        aarch64|arm64) bun_asset="bun-linux-aarch64.zip" ;;
+        *)
+            echo "Unsupported architecture for Bun: $(uname -m)" >&2
+            return 1 ;;
+    esac
+    (
+        local tmp_dir base_url bun_bin
+        tmp_dir=$(secure_mktemp_dir)
+        trap 'rm -rf -- "$tmp_dir"' EXIT
+        base_url="https://github.com/oven-sh/bun/releases/download/${bun_tag}"
+        curl_https "${base_url}/${bun_asset}" -o "${tmp_dir}/${bun_asset}"
+        curl_https "${base_url}/SHASUMS256.txt" -o "${tmp_dir}/SHASUMS256.txt"
+        verify_sha256_from_sums "${tmp_dir}/${bun_asset}" "${tmp_dir}/SHASUMS256.txt" "$bun_asset" "Bun ${bun_tag} (${bun_asset})"
+        unzip -q -o "${tmp_dir}/${bun_asset}" -d "${tmp_dir}/extract"
+        bun_bin="${tmp_dir}/extract/${bun_asset%.zip}/bun"
+        [[ -f "$bun_bin" ]] || { echo "Extracted Bun binary not found at ${bun_bin}." >&2; exit 1; }
+        install -m 0755 "$bun_bin" /usr/local/bin/bun
+        ln -sf /usr/local/bin/bun /usr/local/bin/bunx
+    )
+}
+
+# Build the panel from the main branch (bleeding edge) and lay it out like a release in dest_dir.
+build_panel_from_source() {
+    local dest_dir="$1"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config git unzip
+    if ! check_command cargo; then
+        install_rustup
+        # shellcheck source=/dev/null
+        source "$HOME/.cargo/env"
+    fi
+    install_bun
+    (
+        local build_dir version commit
+        build_dir=$(secure_mktemp_dir)
+        trap 'rm -rf -- "$build_dir"' EXIT
+        git clone --depth 1 "https://github.com/${PANEL_REPO}.git" "$build_dir/src"
+        cd "$build_dir/src" || exit 1
+        rustup toolchain install
+        cargo build --release --locked
+        bun install --frozen-lockfile
+        bun run build
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+        commit=$(git rev-parse --short HEAD)
+        mkdir -p "$dest_dir/resources"
+        install -m 0755 target/release/skyport-panel "$dest_dir/skyport-panel"
+        cp -R public "$dest_dir/public"
+        rm -f "$dest_dir/public/hot"
+        cp -R resources/views "$dest_dir/resources/views"
+        git archive HEAD storage database/.gitignore | tar -x -C "$dest_dir"
+        cp .env.example LICENSE "$dest_dir/"
+        printf '%s-edge+%s\n' "$version" "$commit" > "$dest_dir/VERSION"
+    )
+}
+
+# Set KEY=value in an .env file, replacing an existing (or commented-out) KEY line or appending
+# one. Values with a line break or NUL are refused; anything but a plain value is double-quoted
+# with \ " $ escaped, so it can't end the quotes or expand a variable.
+set_env_value() {
+    local file="$1" key="$2" value="$3" formatted
+    if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+        echo "Refusing to write a line break into ${key}." >&2
+        return 1
+    fi
+    if [[ "$value" =~ ^[A-Za-z0-9_./:@,+-]*$ ]]; then
+        formatted="$value"
+    else
+        formatted="${value//\\/\\\\}"
+        formatted="${formatted//\"/\\\"}"
+        formatted="${formatted//\$/\\\$}"
+        formatted="\"${formatted}\""
+    fi
+    local tmp
+    tmp=$(umask 077 && mktemp "${file}.XXXXXX")
+    SKYPORT_ENV_KEY="$key" SKYPORT_ENV_LINE="${key}=${formatted}" awk '
+        BEGIN { key = ENVIRON["SKYPORT_ENV_KEY"]; line = ENVIRON["SKYPORT_ENV_LINE"]; done = 0 }
+        {
+            stripped = $0
+            sub(/^[[:space:]]*#[[:space:]]*/, "", stripped)
+            if (!done && index(stripped, key "=") == 1) { print line; done = 1; next }
+            print
+        }
+        END { if (!done) print line }
+    ' "$file" > "$tmp"
+    chmod --reference="$file" "$tmp" 2>/dev/null || chmod 600 "$tmp"
+    chown --reference="$file" "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$file"
+}
+
+# Run the panel binary in install_dir as the panel user.
+panel_cmd() {
+    local install_dir="$1" user="$2"; shift 2
+    (cd "$install_dir" && runuser -u "$user" -- "$install_dir/skyport-panel" "$@")
+}
+
+# The panel runs as root-owned code; only .env, storage/ and database/ belong to the panel user.
+set_panel_permissions() {
+    local install_dir="$1" user="$2" group="$3"
+    chown -R root:root "$install_dir"
+    chmod -R u=rwX,go=rX "$install_dir"
+    chmod 0755 "$install_dir/skyport-panel"
+    chown -R "$user:$group" "$install_dir/storage" "$install_dir/database"
+    find "$install_dir/storage" "$install_dir/database" -type d -exec chmod 0750 {} +
+    find "$install_dir/storage" "$install_dir/database" -type f -exec chmod 0640 {} +
+    if [[ -d "$install_dir/storage/backups" ]]; then
+        find "$install_dir/storage/backups" -type d -exec chmod 0700 {} +
+        find "$install_dir/storage/backups" -type f -exec chmod 0600 {} +
+    fi
+    if [[ -f "$install_dir/.env" ]]; then
+        chown "$user:$group" "$install_dir/.env"
+        chmod 0600 "$install_dir/.env"
+    fi
+}
+
+# Write the panel's systemd units: the web server, and the scheduler run every minute by a timer.
+# Removes the PHP panel's queue worker and SSR units, which the Rust panel doesn't need.
+write_panel_services() {
+    local install_dir="$1" user="$2" group="$3" unit
+    for unit in skyport-queue skyport-ssr; do
+        systemctl disable --now "${unit}.service" 2>/dev/null || true
+        rm -f "/etc/systemd/system/${unit}.service"
+    done
+    systemctl disable --now skyport-scheduler.service 2>/dev/null || true
+
+    cat > /etc/systemd/system/skyport-panel.service <<SERVICE
+[Unit]
+Description=Skyport Panel
+After=network-online.target mysql.service mariadb.service postgresql.service
+Wants=network-online.target
+
+[Service]
+User=${user}
+Group=${group}
+WorkingDirectory=${install_dir}
+ExecStart=${install_dir}/skyport-panel serve --host 127.0.0.1 --port ${PANEL_PORT}
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+
+    cat > /etc/systemd/system/skyport-scheduler.service <<SERVICE
+[Unit]
+Description=Skyport Panel scheduler
+After=network-online.target skyport-panel.service
+
+[Service]
+Type=oneshot
+User=${user}
+Group=${group}
+WorkingDirectory=${install_dir}
+ExecStart=${install_dir}/skyport-panel schedule:run
+NoNewPrivileges=true
+PrivateTmp=true
+SERVICE
+
+    cat > /etc/systemd/system/skyport-scheduler.timer <<TIMER
+[Unit]
+Description=Run the Skyport Panel scheduler every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+TIMER
+
+    systemctl daemon-reload
+    systemctl enable skyport-panel.service skyport-scheduler.timer
+}
+
+# Wait until the panel answers HTTP (any status: in production it only serves APP_URL's host).
+wait_for_panel() {
+    local _
+    for _ in $(seq 1 30); do
+        if curl -sS -o /dev/null "http://127.0.0.1:${PANEL_PORT}/up" 2>/dev/null; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}

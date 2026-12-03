@@ -123,6 +123,15 @@ check_root
 echo ""
 init_log "skyport-migrate"
 
+# The import helper (lib/migrate-data.php) runs inside the PHP panel. Skyport Panel 1.0.0-alpha3
+# and later are a Rust application with no PHP runtime, so it can't run against them yet.
+if [[ -x /var/www/skyport/skyport-panel || ! -f /var/www/skyport/artisan ]]; then
+    error "Pterodactyl migration is temporarily unavailable."
+    info "Skyport Panel 1.0.0-alpha3 and later run on Rust, and the importer hasn't been ported yet."
+    info "Your Pterodactyl panel was not touched. Follow https://github.com/skyportsh/installer for updates."
+    exit 1
+fi
+
 # ── Detect Pterodactyl ───────────────────────────────────────
 
 step "Detecting Pterodactyl installation"

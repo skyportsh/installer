@@ -3,20 +3,22 @@ set -euo pipefail
 
 # ──────────────────────────────────────────────────────────────
 #  Skyport Panel Updater
+#  Updates a Rust panel, or upgrades a PHP panel (with artisan) to the Rust panel, in place.
 # ──────────────────────────────────────────────────────────────
 
 TMP_UI_DIR=""
 STAGE=""
-WAS_DOWN=false
-PREVIOUS_COMMIT=""
+SWAPPED=false
 BACKUP_SUBDIR=""
-UPDATE_MODE=""
 VERIFY_CHECKSUM="${SKYPORT_PANEL_SHA256:-}"
 UI_CHECKSUM="${SKYPORT_UI_SHA256:-}"
 
 INSTALL_DIR="/var/www/skyport"
+NEW_DIR="${INSTALL_DIR}.new"
+PREVIOUS_DIR="${INSTALL_DIR}.previous"
 PANEL_USER="www-data"
 PANEL_GROUP="www-data"
+
 
 usage() {
     cat <<'EOF'
@@ -105,8 +107,7 @@ fi
 # ── Helpers ──────────────────────────────────────────────────
 
 read_env() {
-    local key="$1"
-    local line
+    local key="$1" line
     line=$(grep -m1 "^${key}=" "$INSTALL_DIR/.env" 2>/dev/null || true)
     line="${line#*=}"
     line="${line%$'\r'}"
@@ -117,37 +118,78 @@ read_env() {
     echo "$line"
 }
 
-composer_version() {
-    sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$INSTALL_DIR/composer.json" | head -n 1 || true
-}
-
-go_online() {
-    if [[ "$WAS_DOWN" == true ]]; then
-        info "Panel was already in maintenance mode and stays there."
+# The installed version: VERSION for the Rust panel, composer.json for the PHP panel.
+installed_version() {
+    local dir="$1"
+    if [[ -f "$dir/VERSION" ]]; then
+        tr -d '\r\n' < "$dir/VERSION"
+    elif [[ -f "$dir/composer.json" ]]; then
+        sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/composer.json" | head -n 1
     else
-        (cd "$INSTALL_DIR" && php artisan up 2>/dev/null || true)
+        echo "unknown"
     fi
 }
 
-rollback_code() {
-    cd "$INSTALL_DIR"
-    if [[ "$UPDATE_MODE" == "git" && -n "$PREVIOUS_COMMIT" ]]; then
-        git reset --quiet --hard "$PREVIOUS_COMMIT" || return 1
-        COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --no-interaction --optimize-autoloader --no-progress >> "$LOG_FILE" 2>&1 || return 1
-        bun install --frozen-lockfile >> "$LOG_FILE" 2>&1 || bun install >> "$LOG_FILE" 2>&1 || true
+stop_panel_services() {
+    systemctl stop skyport-scheduler.timer skyport-scheduler.service skyport-panel.service \
+        skyport-queue.service skyport-ssr.service 2>/dev/null || true
+}
+
+start_previous_services() {
+    local unit
+    for unit in skyport-panel.service skyport-queue.service skyport-ssr.service skyport-scheduler.service skyport-scheduler.timer; do
+        if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+            systemctl start "$unit" 2>/dev/null || true
+        fi
+    done
+}
+
+# Move the install's data (.env, SQLite files, storage/) from one panel directory to another.
+# Only moves what the source has and the destination lacks, so it can be rerun to roll back.
+move_panel_data() {
+    local from="$1" to="$2" file
+    if [[ -f "$from/.env" ]]; then
+        mv -f "$from/.env" "$to/.env"
     fi
-    if [[ -n "$BACKUP_SUBDIR" && -d "$BACKUP_SUBDIR/build" ]]; then
-        rm -rf "$INSTALL_DIR/public/build"
-        cp -Rp "$BACKUP_SUBDIR/build" "$INSTALL_DIR/public/build"
+    mkdir -p "$to/database"
+    shopt -s nullglob
+    for file in "$from"/database/*.sqlite "$from"/database/*.sqlite-wal "$from"/database/*.sqlite-shm "$from"/database/*.sqlite-journal; do
+        mv -f "$file" "$to/database/"
+    done
+    shopt -u nullglob
+    if [[ -d "$from/storage" ]]; then
+        if [[ -d "$to/storage" ]]; then
+            rm -rf "$to/storage.release"
+            mv "$to/storage" "$to/storage.release"
+        fi
+        mv "$from/storage" "$to/storage"
     fi
-    if [[ -n "$BACKUP_SUBDIR" && -d "$BACKUP_SUBDIR/ssr" ]]; then
-        rm -rf "$INSTALL_DIR/bootstrap/ssr"
-        cp -Rp "$BACKUP_SUBDIR/ssr" "$INSTALL_DIR/bootstrap/ssr"
+}
+
+# Bring the release's storage skeleton and bundled themes into the moved storage/.
+merge_release_storage() {
+    local dir="$1"
+    [[ -d "$dir/storage.release" ]] || return 0
+    cp -Rn "$dir/storage.release/." "$dir/storage/"
+    if [[ -d "$dir/storage.release/themes" ]]; then
+        mkdir -p "$dir/storage/themes"
+        cp -R "$dir/storage.release/themes/." "$dir/storage/themes/"
     fi
-    chown -R "$PANEL_USER:$PANEL_GROUP" "$INSTALL_DIR" 2>/dev/null || true
-    chmod 600 "$INSTALL_DIR/.env" 2>/dev/null || true
-    php artisan optimize:clear >> "$LOG_FILE" 2>&1 || true
-    go_online
+    rm -rf "$dir/storage.release"
+}
+
+# Put the previous version back in place, with its data, and start it again.
+rollback_swap() {
+    stop_panel_services
+    if [[ "$SWAPPED" == true && -d "$PREVIOUS_DIR" ]]; then
+        move_panel_data "$INSTALL_DIR" "$PREVIOUS_DIR"
+        rm -rf "${INSTALL_DIR}.failed"
+        mv "$INSTALL_DIR" "${INSTALL_DIR}.failed"
+        mv "$PREVIOUS_DIR" "$INSTALL_DIR"
+        rm -rf "$INSTALL_DIR/storage.release"
+        SWAPPED=false
+    fi
+    start_previous_services
 }
 
 on_exit() {
@@ -157,35 +199,31 @@ on_exit() {
     if [[ -n "$TMP_UI_DIR" && -d "$TMP_UI_DIR" ]]; then
         rm -rf "$TMP_UI_DIR"
     fi
-
     if [[ $status -eq 0 ]]; then
         return 0
     fi
 
     set +e
     case "$STAGE" in
-        code)
-            warn "Update failed before database migrations."
-            if [[ "$UPDATE_MODE" == "git" && -n "$PREVIOUS_COMMIT" ]]; then
-                if rollback_code; then
-                    warn "Rolled back to previous commit (${PREVIOUS_COMMIT:0:7}) and exited maintenance mode."
-                else
-                    warn "Automatic rollback failed. Panel stays in maintenance mode."
-                    info "Previous commit: $PREVIOUS_COMMIT"
-                    info "Backup: $BACKUP_SUBDIR"
-                fi
+        download)
+            rm -rf "$NEW_DIR"
+            warn "Update failed while fetching the new version. Nothing was changed."
+            ;;
+        swap)
+            warn "Update failed before database migrations. Restoring the previous version..."
+            if rollback_swap; then
+                warn "Restored the previous version (${CURRENT_VERSION})."
             else
-                warn "Release update failed before migrations. Panel stays in maintenance mode."
-                info "Backup: $BACKUP_SUBDIR"
-                info "Once resolved, run: cd $INSTALL_DIR && php artisan up"
+                warn "Automatic rollback failed. The previous version is in ${PREVIOUS_DIR}."
             fi
+            info "Backup: $BACKUP_SUBDIR"
             ;;
         database)
             warn "Update failed during or after database migrations."
-            warn "Panel stays in maintenance mode to protect data integrity."
-            info "Backup: $BACKUP_SUBDIR"
-            [[ -n "$PREVIOUS_COMMIT" ]] && info "Previous commit: $PREVIOUS_COMMIT"
-            info "Fix the error and retry, or restore the backup, then run: cd $INSTALL_DIR && php artisan up"
+            warn "The panel is stopped to protect data integrity."
+            info "Backup:           $BACKUP_SUBDIR"
+            info "Previous version: $PREVIOUS_DIR"
+            info "Fix the error and rerun this script, or restore the backup and move ${PREVIOUS_DIR} back."
             ;;
     esac
 
@@ -203,7 +241,11 @@ init_log "skyport-update"
 
 # ── Check installation ───────────────────────────────────────
 
-if [[ ! -f "$INSTALL_DIR/artisan" ]]; then
+if [[ -x "$INSTALL_DIR/skyport-panel" ]]; then
+    LEGACY=false
+elif [[ -f "$INSTALL_DIR/artisan" ]]; then
+    LEGACY=true
+else
     error "No Skyport panel found at $INSTALL_DIR."
     exit 1
 fi
@@ -213,57 +255,62 @@ if [[ ! -f "$INSTALL_DIR/.env" ]]; then
     exit 1
 fi
 
-CURRENT_VERSION=$(cd "$INSTALL_DIR" && php artisan tinker --no-interaction --execute "echo config('app.version');" 2>/dev/null || echo "unknown")
-success "Found Skyport panel at $INSTALL_DIR (${CURRENT_VERSION})"
+PANEL_ARTIFACT=$(panel_release_artifact) || { error "Unsupported architecture: $(uname -m). Use x86_64 or aarch64."; exit 1; }
+CURRENT_VERSION=$(installed_version "$INSTALL_DIR")
+if $LEGACY; then
+    success "Found the PHP Skyport panel at $INSTALL_DIR (${CURRENT_VERSION})"
+else
+    success "Found Skyport panel at $INSTALL_DIR (${CURRENT_VERSION})"
+fi
 
 # ── Determine update source ─────────────────────────────────
 
 step "Update source"
 
-if [[ -d "$INSTALL_DIR/.git" ]]; then
-    info "Installation is git-based (bleeding edge)."
-    UPDATE_MODE="git"
-    git config --global --add safe.directory "$INSTALL_DIR" 2>/dev/null || true
-    if [[ -n "$(cd "$INSTALL_DIR" && git -c core.fileMode=false status --porcelain --untracked-files=no)" ]]; then
-        warn "Local tracked files in $INSTALL_DIR have uncommitted modifications:"
-        (cd "$INSTALL_DIR" && git -c core.fileMode=false status --short --untracked-files=no)
-        error "Commit, stash, or revert local changes before updating."
-        exit 1
-    fi
+if [[ "$CURRENT_VERSION" == *-edge* || ( $LEGACY == true && -d "$INSTALL_DIR/.git" ) ]]; then
+    CHANNEL="edge"
+    info "This installation follows bleeding edge: main will be built from source."
 else
-    info "Installation is release-based (stable)."
-    UPDATE_MODE="release"
+    CHANNEL="stable"
 fi
 
-if [[ "$UPDATE_MODE" == "git" && -n "$VERIFY_CHECKSUM" ]]; then
-    error "--verify-checksum applies to release-based installations, not git-based installs."
+if [[ "$CHANNEL" == "edge" && -n "$VERIFY_CHECKSUM" ]]; then
+    error "--verify-checksum applies to release-based installations, not bleeding-edge builds."
     exit 1
 fi
 
-LATEST_TAG=$(latest_github_release "skyportsh/panel")
-
-if [[ "$UPDATE_MODE" == "release" && -n "$LATEST_TAG" ]]; then
+LATEST_TAG=""
+if [[ "$CHANNEL" == "stable" ]]; then
+    LATEST_TAG=$(latest_github_release "$PANEL_REPO")
+    if [[ -z "$LATEST_TAG" ]]; then
+        error "Could not find the latest Skyport Panel release on GitHub."
+        exit 1
+    fi
     info "Latest release: $LATEST_TAG"
-elif [[ "$UPDATE_MODE" == "git" ]]; then
-    info "Will pull latest from main branch."
+    if [[ "$CURRENT_VERSION" == "${LATEST_TAG#v}" ]]; then
+        success "Already on the latest release."
+        if ! ask_yes_no "Reinstall ${LATEST_TAG} anyway?" "n"; then
+            exit 0
+        fi
+    fi
 fi
 
+if $LEGACY; then
+    echo ""
+    warn "This upgrades the PHP panel to the Rust panel."
+    info "Your database, .env, uploads and themes are kept. Everyone has to sign in again"
+    info "afterwards, and the queue worker and SSR services are removed (no longer needed)."
+fi
+
+echo ""
 if ! ask_yes_no "Proceed with update?" "y"; then
     info "Update cancelled."
     exit 0
 fi
 
-# ── Back up database, .env & assets ──────────────────────────
+# ── Back up database & .env ──────────────────────────────────
 
 step "Preparing update"
-
-if [[ -f "$INSTALL_DIR/storage/framework/down" ]]; then
-    WAS_DOWN=true
-fi
-
-if [[ "$UPDATE_MODE" == "git" ]]; then
-    PREVIOUS_COMMIT=$(cd "$INSTALL_DIR" && git rev-parse HEAD)
-fi
 
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 BACKUP_SUBDIR="$INSTALL_DIR/storage/backups/${TIMESTAMP}"
@@ -276,25 +323,22 @@ backup_panel() {
     chmod 600 .env
     cp -p .env "$BACKUP_SUBDIR/env"
     chmod 600 "$BACKUP_SUBDIR/env"
-    [[ -n "$PREVIOUS_COMMIT" ]] && printf '%s\n' "$PREVIOUS_COMMIT" > "$BACKUP_SUBDIR/commit"
-    [[ -d public/build ]] && cp -Rp public/build "$BACKUP_SUBDIR/build"
-    [[ -d bootstrap/ssr ]] && cp -Rp bootstrap/ssr "$BACKUP_SUBDIR/ssr"
 
     local db_conn
     db_conn=$(read_env DB_CONNECTION)
 
-    case "$db_conn" in
+    case "${db_conn:-sqlite}" in
         sqlite)
             local db_path
             db_path=$(read_env DB_DATABASE)
             [[ -n "$db_path" ]] || db_path="$INSTALL_DIR/database/database.sqlite"
+            [[ "$db_path" == /* ]] || db_path="$INSTALL_DIR/$db_path"
             if [[ -f "$db_path" ]]; then
-                # VACUUM INTO produces a consistent snapshot even under WAL mode.
-                (umask 077 && php -r '
-                    $pdo = new PDO("sqlite:" . $argv[1]);
-                    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
-                    $pdo->exec("VACUUM INTO " . $pdo->quote($argv[2]));
-                ' "$db_path" "$BACKUP_SUBDIR/database.sqlite")
+                check_command sqlite3 || DEBIAN_FRONTEND=noninteractive apt-get install -y sqlite3
+                # VACUUM INTO writes a consistent snapshot, in WAL mode too.
+                local quote="'" target="$BACKUP_SUBDIR/database.sqlite"
+                local escaped="${target//$quote/$quote$quote}"
+                (umask 077 && sqlite3 "$db_path" "VACUUM INTO '${escaped}'")
                 echo "Backed up SQLite via VACUUM INTO to $BACKUP_SUBDIR/database.sqlite"
             fi
             ;;
@@ -325,179 +369,86 @@ backup_panel() {
             echo "Backed up PostgreSQL to $BACKUP_SUBDIR/database.sql"
             ;;
         *)
-            echo "Warning: unsupported DB_CONNECTION '$db_conn' — skipped automatic DB dump."
+            echo "Warning: unsupported DB_CONNECTION '$db_conn': skipped the automatic database backup."
             ;;
     esac
 }
 
-run_step "Backing up database, .env, and built assets" backup_panel
+run_step "Backing up database and .env" backup_panel || abort_with_log "Backup failed. Nothing was changed."
 
-enter_maintenance() {
-    cd "$INSTALL_DIR"
-    [[ "$WAS_DOWN" == true ]] || php artisan down --retry=60 2>/dev/null || true
-}
+# ── Fetch the new version (the panel keeps running) ──────────
 
-run_step "Entering maintenance mode" enter_maintenance
-STAGE="code"
+STAGE="download"
 
-# ── Pull code ────────────────────────────────────────────────
-
-step "Downloading update"
-
-pull_code() {
-    cd "$INSTALL_DIR"
-    if [[ "$UPDATE_MODE" == "git" ]]; then
-        git fetch --all --tags
-        git reset --hard origin/main
+fetch_new_version() {
+    rm -rf "$NEW_DIR"
+    mkdir -p "$NEW_DIR"
+    if [[ "$CHANNEL" == "stable" ]]; then
+        fetch_panel_release "$LATEST_TAG" "$NEW_DIR" "$VERIFY_CHECKSUM"
     else
-        if [[ -n "$LATEST_TAG" ]]; then
-            (
-                local tmp_dir tmp_tar tmp_src
-                tmp_dir=$(secure_mktemp_dir)
-                trap 'rm -rf -- "$tmp_dir"' EXIT
-                tmp_tar="${tmp_dir}/panel-${LATEST_TAG}.tar.gz"
-                tmp_src="${tmp_dir}/src"
-                mkdir -p "$tmp_src"
-
-                download_and_verify_github_tarball "skyportsh/panel" "$LATEST_TAG" "$tmp_tar" "$VERIFY_CHECKSUM" "Skyport Panel ${LATEST_TAG}"
-                tar -xzf "$tmp_tar" --strip-components=1 -C "$tmp_src"
-
-                # Preserve .env, database, storage, and vendor
-                rsync -a --exclude='.env' --exclude='database/database.sqlite' \
-                    --exclude='storage/logs' --exclude='storage/backups' \
-                    --exclude='vendor' --exclude='node_modules' \
-                    "$tmp_src/" "$INSTALL_DIR/"
-            )
-        else
-            error "No release found and not a git installation."
-            exit 1
-        fi
+        build_panel_from_source "$NEW_DIR"
     fi
 }
 
-run_step "Pulling latest code" pull_code
+if [[ "$CHANNEL" == "stable" ]]; then
+    run_step "Downloading ${LATEST_TAG} (${PANEL_ARTIFACT})" fetch_new_version
+else
+    run_step "Building the panel from source (this takes a while)" fetch_new_version
+fi
+NEW_VERSION=$(installed_version "$NEW_DIR")
 
-# ── Update dependencies ──────────────────────────────────────
+# ── Swap in the new version ──────────────────────────────────
 
-step "Updating dependencies"
+step "Installing ${NEW_VERSION}"
 
-update_php_deps() {
-    cd "$INSTALL_DIR"
-    COMPOSER_ALLOW_SUPERUSER=1 composer install --no-dev --no-interaction --optimize-autoloader --no-progress
+STAGE="swap"
+
+swap_versions() {
+    stop_panel_services
+    rm -rf "$PREVIOUS_DIR"
+    mv "$INSTALL_DIR" "$PREVIOUS_DIR"
+    mv "$NEW_DIR" "$INSTALL_DIR"
+    SWAPPED=true
+    move_panel_data "$PREVIOUS_DIR" "$INSTALL_DIR"
+    merge_release_storage "$INSTALL_DIR"
+    if [[ -z "$(read_env TRUSTED_PROXIES)" ]]; then
+        set_env_value "$INSTALL_DIR/.env" TRUSTED_PROXIES "127.0.0.1,::1"
+    fi
+    set_panel_permissions "$INSTALL_DIR" "$PANEL_USER" "$PANEL_GROUP"
 }
 
-update_js_deps() {
-    cd "$INSTALL_DIR"
-    bun install --frozen-lockfile 2>/dev/null || bun install
-}
+# Not run_step: SWAPPED must be set in this shell for the rollback.
+echo "=== [$(date '+%H:%M:%S')] Swapping in the new version ===" >> "$LOG_FILE"
+swap_versions >> "$LOG_FILE" 2>&1
+success "Swapped in the new version (previous kept in ${PREVIOUS_DIR})"
 
-run_step "Installing PHP dependencies" update_php_deps
-run_step "Installing JS dependencies" update_js_deps
-
-# ── Build & migrate ──────────────────────────────────────────
-
-step "Building"
-
-generate_wayfinder() {
-    cd "$INSTALL_DIR"
-    php artisan wayfinder:generate --with-form --no-interaction
-}
-
-build_assets() {
-    cd "$INSTALL_DIR"
-    bun run build:ssr
-}
-
-run_migrations() {
-    cd "$INSTALL_DIR"
-    php artisan migrate --force --no-interaction
-}
-
-clear_caches() {
-    cd "$INSTALL_DIR"
-    php artisan optimize:clear
-}
-
-run_step "Generating route bindings" generate_wayfinder
-run_step "Building assets" build_assets
+# ── Migrate & start ──────────────────────────────────────────
 
 STAGE="database"
+
+run_migrations() {
+    panel_cmd "$INSTALL_DIR" "$PANEL_USER" migrate --force --no-interaction
+}
+
 run_step "Running migrations" run_migrations
-run_step "Clearing caches" clear_caches
 
-# ── Permissions ──────────────────────────────────────────────
-
-fix_permissions() {
-    cd "$INSTALL_DIR"
-    chown -R "$PANEL_USER:$PANEL_GROUP" .
-    if [[ -f .env ]]; then
-        chown "$PANEL_USER:$PANEL_GROUP" .env
-        chmod 600 .env
-    fi
-    find storage bootstrap/cache -path 'storage/backups' -prune -o -type d -exec chmod 755 {} +
-    find storage bootstrap/cache -path 'storage/backups' -prune -o -type f -exec chmod 644 {} +
-    if [[ -d storage/backups ]]; then
-        find storage/backups -type d -exec chmod 700 {} +
-        find storage/backups -type f \( -name 'env' -o -name '.env' -o -name '.env.*' -o -name 'database.*' \) -exec chmod 600 {} +
-    fi
-    if [[ -f database/database.sqlite ]]; then
-        chown "$PANEL_USER:$PANEL_GROUP" database database/database.sqlite
-        chmod 775 database
-        chmod 664 database/database.sqlite
-    fi
+start_services() {
+    write_panel_services "$INSTALL_DIR" "$PANEL_USER" "$PANEL_GROUP"
+    systemctl restart skyport-panel.service
+    systemctl start skyport-scheduler.timer
+    wait_for_panel
 }
 
-run_step "Fixing permissions" fix_permissions
-
-# ── Restart services ─────────────────────────────────────────
-
-step "Restarting services"
-
-restart_services() {
-    cd "$INSTALL_DIR"
-    php artisan queue:restart 2>/dev/null || true
-    if php artisan octane:status >/dev/null 2>&1; then
-        php artisan octane:reload 2>/dev/null || true
-    fi
-    php artisan inertia:stop-ssr 2>/dev/null || true
-    systemctl restart skyport-panel 2>/dev/null || true
-    systemctl restart skyport-queue 2>/dev/null || true
-    systemctl restart skyport-ssr 2>/dev/null || true
-}
-
-exit_maintenance() {
-    go_online
-}
-
-run_step "Restarting services" restart_services
-run_step "Exiting maintenance mode" exit_maintenance
 STAGE=""
-
-# Verify
-sleep 2
-FAILED=""
-for svc in skyport-panel skyport-queue skyport-ssr; do
-    if ! systemctl is-active --quiet "$svc"; then
-        FAILED="$FAILED $svc"
-    fi
-done
-
-if [[ -n "$FAILED" ]]; then
-    warn "Some services may still be starting:$FAILED"
-else
+if run_step "Starting the panel and scheduler" start_services; then
     success "All services running"
+else
+    warn "The panel didn't answer yet. Check: systemctl status skyport-panel"
 fi
 
-NEW_VERSION=$(cd "$INSTALL_DIR" && php artisan tinker --no-interaction --execute "echo config('app.version');" 2>/dev/null || echo "unknown")
-PANEL_PROTOCOL=$(cd "$INSTALL_DIR" && php artisan tinker --no-interaction --execute "echo config('app.protocol_version', '');" 2>/dev/null || true)
-SHIPPED_VERSION=$(composer_version)
 ENV_APP_VERSION=$(read_env APP_VERSION)
-
-if [[ -n "$ENV_APP_VERSION" && -n "$SHIPPED_VERSION" && "$ENV_APP_VERSION" != "$SHIPPED_VERSION" ]]; then
-    warn ".env sets APP_VERSION=${ENV_APP_VERSION} while composer.json reports ${SHIPPED_VERSION}. Remove APP_VERSION from .env to follow composer.json, then run: php artisan optimize:clear && systemctl restart skyport-panel"
-fi
-if [[ -n "$PANEL_PROTOCOL" ]]; then
-    info "Panel protocol version: v${PANEL_PROTOCOL} (skyportd nodes only need a matching protocol version)."
+if [[ -n "$ENV_APP_VERSION" && "$ENV_APP_VERSION" != "$NEW_VERSION" ]]; then
+    warn ".env sets APP_VERSION=${ENV_APP_VERSION}, overriding the installed ${NEW_VERSION}. Remove it from .env, then run: systemctl restart skyport-panel"
 fi
 
 # ── Done ─────────────────────────────────────────────────────
@@ -508,14 +459,17 @@ step "Update complete"
 
 echo ""
 echo -e "  ${ORANGE}╭──────────────────────────────────────────────────────╮${RESET}"
-echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}   ${WHITE}Panel updated!${RESET}                                     ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
+echo -e "  ${ORANGE}│${RESET}   ${WHITE}Panel updated!${RESET}"
+echo -e "  ${ORANGE}│${RESET}"
 echo -e "  ${ORANGE}│${RESET}   ${GRAY}Previous:${RESET} ${DIM}${CURRENT_VERSION}${RESET}"
 echo -e "  ${ORANGE}│${RESET}   ${GRAY}Current:${RESET}  ${ORANGE_DARK}${NEW_VERSION}${RESET}"
-echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
-echo -e "  ${ORANGE}│${RESET}   ${GRAY}Backup:${RESET} ${DIM}${BACKUP_SUBDIR}${RESET}"
-echo -e "  ${ORANGE}│${RESET}   ${GRAY}Log:${RESET}    ${DIM}${LOG_FILE}${RESET}"
-echo -e "  ${ORANGE}│${RESET}                                                      ${ORANGE}│${RESET}"
+echo -e "  ${ORANGE}│${RESET}"
+echo -e "  ${ORANGE}│${RESET}   ${GRAY}Backup:${RESET}   ${DIM}${INSTALL_DIR}/storage/backups/${TIMESTAMP}${RESET}"
+echo -e "  ${ORANGE}│${RESET}   ${GRAY}Previous:${RESET} ${DIM}${PREVIOUS_DIR}${RESET}"
+echo -e "  ${ORANGE}│${RESET}   ${GRAY}Log:${RESET}      ${DIM}${LOG_FILE}${RESET}"
 echo -e "  ${ORANGE}╰──────────────────────────────────────────────────────╯${RESET}"
 echo ""
+if $LEGACY; then
+    info "Everyone needs to sign in again. Once you've checked the panel, the old PHP code"
+    info "can be removed with: rm -rf ${PREVIOUS_DIR}"
+fi

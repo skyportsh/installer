@@ -23,13 +23,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/skyportsh/installer/main/ins
 
 ## Panel Stack
 
-- PHP 8.4 with Swoole
-- Laravel Octane (Swoole)
-- Inertia SSR (Node.js)
-- Bun (asset compilation)
+- Skyport Panel: a single binary built on Laravel for Rust (no PHP, Node.js or Composer)
+- Pre-built release tarballs for x86_64 and aarch64, verified by SHA-256 (bleeding edge builds `main` from source with Rust and Bun)
 - SQLite (default) or MySQL/MariaDB
-- Nginx reverse proxy
-- Optional Let's Encrypt SSL via Certbot
+- Nginx reverse proxy, with an optional Let's Encrypt certificate via Certbot
+- systemd: `skyport-panel.service`, plus `skyport-scheduler.timer` running the scheduler every minute
 
 ## Daemon
 
@@ -47,11 +45,16 @@ bash <(curl -fsSL https://raw.githubusercontent.com/skyportsh/installer/main/upd
 bash <(curl -fsSL https://raw.githubusercontent.com/skyportsh/installer/main/update-daemon.sh)
 ```
 
-Both scripts back up your data before updating, handle maintenance mode, and restart services automatically.
+Both scripts back up your data before updating and restart services automatically. The panel updater downloads the new version while the old one keeps running, swaps it in (keeping the previous version in `/var/www/skyport.previous`), and rolls back on its own if anything fails before the database migrations.
+
+`update-panel.sh` also upgrades a PHP panel (1.0.0-alpha2 and earlier) to the Rust panel in place: the database, `.env`, uploads and themes are kept, the queue worker and SSR services are removed, and everyone has to sign in again afterwards.
 
 ## Migrating from Pterodactyl
 
-If you have an existing Pterodactyl panel, install Skyport first, then run the migration script on the same machine:
+> [!WARNING]
+> Pterodactyl migration is temporarily unavailable: its importer runs inside the PHP panel, and Skyport Panel 1.0.0-alpha3 and later run on Rust. It will come back as a panel command.
+
+On a PHP Skyport panel (1.0.0-alpha2 and earlier), install Skyport first, then run the migration script on the same machine:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/skyportsh/installer/main/migrate-panel.sh)
