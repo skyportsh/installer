@@ -331,6 +331,8 @@ create_service() {
 Description=skyportd — Skyport Daemon
 After=docker.service network.target
 Wants=docker.service
+StartLimitBurst=5
+StartLimitIntervalSec=60
 
 [Service]
 User=${DAEMON_USER}
@@ -338,8 +340,6 @@ WorkingDirectory=${INSTALL_DIR}
 ExecStart=${INSTALL_DIR}/skyportd
 Restart=always
 RestartSec=5
-StartLimitBurst=5
-StartLimitIntervalSec=60
 StandardOutput=journal
 StandardError=journal
 
