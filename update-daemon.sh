@@ -329,6 +329,19 @@ install_staged_binary() {
 
 run_step "Installing new binary" install_staged_binary
 
+# Installers before December 2026 put the start limits in [Service], where systemd ignores them.
+fix_service_start_limits() {
+    local unit=/etc/systemd/system/skyportd.service
+    [[ -f "$unit" ]] || return 0
+    if awk '/^\[/ { in_service = ($0 == "[Service]") } in_service && /^StartLimit(Burst|IntervalSec)=/ { found = 1 } END { exit !found }' "$unit"; then
+        sed -i '/^StartLimitBurst=/d; /^StartLimitIntervalSec=/d' "$unit"
+        sed -i 's/^\[Unit\]$/[Unit]\nStartLimitBurst=5\nStartLimitIntervalSec=60/' "$unit"
+        systemctl daemon-reload
+    fi
+}
+
+run_step "Checking the skyportd service" fix_service_start_limits
+
 # ── Start & verify with rollback ─────────────────────────────
 
 rollback_daemon() {
