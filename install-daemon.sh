@@ -134,8 +134,13 @@ success "Architecture: $ARCH"
 
 if [[ -f "$INSTALL_DIR/skyportd" ]]; then
     warn "An existing skyportd installation was found at $INSTALL_DIR."
+    info "Reinstalling replaces the binary and enrols this node again."
+    info "Server files, backups and the server list in $INSTALL_DIR are kept."
+    info "If you enrol with a new panel, skyportd moves an old server's files to"
+    info "$INSTALL_DIR/volumes/.skyport-retired/ when a new server takes its id."
+    info "To update without enrolling again, run update-daemon.sh instead."
     echo ""
-    if ask_yes_no "Remove it and start fresh?" "n"; then
+    if ask_yes_no "Reinstall skyportd?" "n"; then
         systemctl stop skyportd 2>/dev/null || true
         rm -f "$INSTALL_DIR/skyportd"
         success "Removed existing binary."
