@@ -345,6 +345,11 @@ WorkingDirectory=${INSTALL_DIR}
 ExecStart=${INSTALL_DIR}/skyportd
 Restart=always
 RestartSec=5
+# Each running server holds a docker logs process and its pipes, and every
+# docker command is a process: hundreds of servers need far more than the
+# 1024 open files and default task limit a plain unit gets.
+LimitNOFILE=1048576
+TasksMax=infinity
 StandardOutput=journal
 StandardError=journal
 

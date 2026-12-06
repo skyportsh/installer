@@ -340,7 +340,26 @@ fix_service_start_limits() {
     fi
 }
 
+# Installers before December 2026 left the open-file and task limits at their defaults, which
+# run out at a few hundred servers. Limits an administrator set themselves are kept.
+fix_service_resource_limits() {
+    local unit=/etc/systemd/system/skyportd.service changed=0
+    [[ -f "$unit" ]] || return 0
+    if ! grep -q '^LimitNOFILE=' "$unit"; then
+        sed -i 's/^\[Service\]$/[Service]\nLimitNOFILE=1048576/' "$unit"
+        changed=1
+    fi
+    if ! grep -q '^TasksMax=' "$unit"; then
+        sed -i 's/^\[Service\]$/[Service]\nTasksMax=infinity/' "$unit"
+        changed=1
+    fi
+    if [[ $changed -eq 1 ]]; then
+        systemctl daemon-reload
+    fi
+}
+
 run_step "Checking the skyportd service" fix_service_start_limits
+run_step "Checking the skyportd service limits" fix_service_resource_limits
 
 # ── Start & verify with rollback ─────────────────────────────
 
