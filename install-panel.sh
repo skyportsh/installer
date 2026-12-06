@@ -385,8 +385,9 @@ unset ADMIN_PASSWORD
 
 send_install_telemetry() {
     if $TELEMETRY_ENABLED; then
-        # Saved like the admin setting, so it can be turned off again in the panel.
-        panel_cmd "$INSTALL_DIR" "$PANEL_USER" telemetry:set on --no-interaction || return 1
+        # Saved like the admin setting, so it can be turned off again in the panel. Never fatal:
+        # panels before telemetry:set already had telemetry on by default.
+        panel_cmd "$INSTALL_DIR" "$PANEL_USER" telemetry:set on --no-interaction || true
         panel_cmd "$INSTALL_DIR" "$PANEL_USER" telemetry:report --event=install --no-interaction || true
     fi
 }
