@@ -262,9 +262,11 @@ info "This includes:"
 info "  • A download/install count (counted once)"
 info "  • Anonymised error types if the panel encounters issues"
 info "No personal data, server details, or IP addresses are ever sent."
+info "Telemetry is off unless you turn it on. You can change this later in"
+info "the admin settings."
 echo ""
 
-if ask_yes_no "Enable anonymous telemetry?" "y"; then
+if ask_yes_no "Enable anonymous telemetry?" "n"; then
     TELEMETRY_ENABLED=true
 else
     TELEMETRY_ENABLED=false
@@ -354,9 +356,6 @@ configure_env() {
 
     # Nginx on this machine is the only proxy in front of the panel.
     set_env_value .env TRUSTED_PROXIES "127.0.0.1,::1"
-    if ! $TELEMETRY_ENABLED; then
-        set_env_value .env SKYPORT_TELEMETRY_ENABLED false
-    fi
     chown "$PANEL_USER:$PANEL_GROUP" .env
     chmod 600 .env
 }
@@ -386,6 +385,9 @@ unset ADMIN_PASSWORD
 
 send_install_telemetry() {
     if $TELEMETRY_ENABLED; then
+        # Saved like the admin setting, so it can be turned off again in the panel. Never fatal:
+        # panels before telemetry:set already had telemetry on by default.
+        panel_cmd "$INSTALL_DIR" "$PANEL_USER" telemetry:set on --no-interaction || true
         panel_cmd "$INSTALL_DIR" "$PANEL_USER" telemetry:report --event=install --no-interaction || true
     fi
 }
