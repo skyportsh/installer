@@ -27,7 +27,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/skyportsh/installer/main/ins
 - Pre-built release tarballs for x86_64 and aarch64, verified by SHA-256 (bleeding edge builds `main` from source with Rust and Bun)
 - SQLite (default) or MySQL/MariaDB
 - Nginx reverse proxy, with an optional Let's Encrypt certificate via Certbot
-- systemd: `skyport-panel.service`, plus `skyport-scheduler.timer` running the scheduler every minute
+- systemd: `skyport-panel.service`, `skyport-queue.service` (background jobs), plus `skyport-scheduler.timer` running the scheduler every minute
 
 ## Daemon
 
@@ -47,7 +47,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/skyportsh/installer/main/upd
 
 Both scripts back up your data before updating and restart services automatically. The panel updater downloads the new version while the old one keeps running, swaps it in (keeping the previous version in `/var/www/skyport.previous`), and rolls back on its own if anything fails before the database migrations.
 
-`update-panel.sh` also upgrades a PHP panel (1.0.0-alpha2 and earlier) to the Rust panel in place: the database, `.env`, uploads and themes are kept, the queue worker and SSR services are removed, and everyone has to sign in again afterwards.
+`update-panel.sh` also upgrades a PHP panel (1.0.0-alpha2 and earlier) to the Rust panel in place: the database, `.env`, uploads and themes are kept, the SSR service is removed, `skyport-queue.service` is switched to `skyport-panel queue:work`, and everyone has to sign in again afterwards.
 
 ## Migrating from Pterodactyl
 

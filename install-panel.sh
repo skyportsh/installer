@@ -499,15 +499,15 @@ step "Starting Skyport"
 
 start_services() {
     write_panel_services "$INSTALL_DIR" "$PANEL_USER" "$PANEL_GROUP"
-    systemctl restart skyport-panel.service
+    systemctl restart skyport-panel.service skyport-queue.service
     systemctl start skyport-scheduler.timer
-    wait_for_panel
+    wait_for_panel && systemctl is-active --quiet skyport-queue.service
 }
 
-if run_step "Starting the panel and scheduler" start_services; then
+if run_step "Starting the panel, queue worker and scheduler" start_services; then
     success "Skyport Panel is running"
 else
-    warn "The panel didn't answer yet. Check: systemctl status skyport-panel"
+    warn "Check service startup with: systemctl status skyport-panel skyport-queue"
 fi
 
 # ── Done ─────────────────────────────────────────────────────
@@ -527,6 +527,7 @@ echo -e "  ${ORANGE}│${RESET}   ${GRAY}Admin:${RESET} ${ORANGE_DARK}${ADMIN_EM
 echo -e "  ${ORANGE}│${RESET}"
 echo -e "  ${ORANGE}│${RESET}   ${GRAY}Services:${RESET}"
 echo -e "  ${ORANGE}│${RESET}     ${DIM}systemctl status skyport-panel${RESET}"
+echo -e "  ${ORANGE}│${RESET}     ${DIM}systemctl status skyport-queue${RESET}"
 echo -e "  ${ORANGE}│${RESET}     ${DIM}systemctl list-timers skyport-scheduler.timer${RESET}"
 echo -e "  ${ORANGE}│${RESET}"
 echo -e "  ${ORANGE}│${RESET}   ${GRAY}Log:${RESET} ${DIM}${LOG_FILE}${RESET}"

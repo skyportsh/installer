@@ -299,7 +299,8 @@ if $LEGACY; then
     echo ""
     warn "This upgrades the PHP panel to the Rust panel."
     info "Your database, .env, uploads and themes are kept. Everyone has to sign in again"
-    info "afterwards, and the queue worker and SSR services are removed (no longer needed)."
+    info "afterwards. The Rust worker replaces the PHP worker and SSR is removed."
+    warn "Drain pending PHP jobs before upgrading. The Rust worker expects Rust job payloads."
 fi
 
 echo ""
@@ -434,16 +435,20 @@ run_step "Running migrations" run_migrations
 
 start_services() {
     write_panel_services "$INSTALL_DIR" "$PANEL_USER" "$PANEL_GROUP"
-    systemctl restart skyport-panel.service
+    systemctl restart skyport-panel.service skyport-queue.service
     systemctl start skyport-scheduler.timer
-    wait_for_panel
+    wait_for_panel && systemctl is-active --quiet skyport-queue.service
 }
 
 STAGE=""
-if run_step "Starting the panel and scheduler" start_services; then
+if run_step "Starting the panel, queue worker and scheduler" start_services; then
     success "All services running"
 else
-    warn "The panel didn't answer yet. Check: systemctl status skyport-panel"
+    warn "Check service startup with: systemctl status skyport-panel skyport-queue"
+fi
+
+if [[ "$(read_env LOG_LEVEL)" == debug ]]; then
+    warn "Existing LOG_LEVEL=debug logs SQL queries. Set LOG_LEVEL=warn in .env and restart skyport-panel and skyport-queue."
 fi
 
 ENV_APP_VERSION=$(read_env APP_VERSION)

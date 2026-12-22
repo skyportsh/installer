@@ -846,14 +846,12 @@ set_panel_permissions() {
     fi
 }
 
-# Write the panel's systemd units: the web server, and the scheduler run every minute by a timer.
-# Removes the PHP panel's queue worker and SSR units, which the Rust panel doesn't need.
+# Write the panel's systemd units: the web server, the queue worker, and the scheduler run every minute by a timer.
+# Removes the PHP panel's SSR unit, which the Rust panel doesn't need.
 write_panel_services() {
-    local install_dir="$1" user="$2" group="$3" unit
-    for unit in skyport-queue skyport-ssr; do
-        systemctl disable --now "${unit}.service" 2>/dev/null || true
-        rm -f "/etc/systemd/system/${unit}.service"
-    done
+    local install_dir="$1" user="$2" group="$3"
+    systemctl disable --now skyport-ssr.service 2>/dev/null || true
+    rm -f /etc/systemd/system/skyport-ssr.service
     systemctl disable --now skyport-scheduler.service 2>/dev/null || true
 
     cat > /etc/systemd/system/skyport-panel.service <<SERVICE
@@ -870,6 +868,27 @@ ExecStart=${install_dir}/skyport-panel serve --host 127.0.0.1 --port ${PANEL_POR
 Restart=always
 RestartSec=5
 TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+
+    cat > /etc/systemd/system/skyport-queue.service <<SERVICE
+[Unit]
+Description=Skyport Panel queue worker
+After=network-online.target mysql.service mariadb.service postgresql.service skyport-panel.service
+Wants=network-online.target
+
+[Service]
+User=${user}
+Group=${group}
+WorkingDirectory=${install_dir}
+ExecStart=${install_dir}/skyport-panel queue:work --sleep=3
+Restart=always
+RestartSec=5
+TimeoutStopSec=60
 NoNewPrivileges=true
 PrivateTmp=true
 
@@ -905,7 +924,7 @@ WantedBy=timers.target
 TIMER
 
     systemctl daemon-reload
-    systemctl enable skyport-panel.service skyport-scheduler.timer
+    systemctl enable skyport-panel.service skyport-queue.service skyport-scheduler.timer
 }
 
 # Wait until the panel answers HTTP (any status: in production it only serves APP_URL's host).
